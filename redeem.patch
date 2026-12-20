@@ -1,0 +1,1796 @@
+diff --git a/backend/internal/handler/admin/redeem_handler.go b/backend/internal/handler/admin/redeem_handler.go
+--- a/backend/internal/handler/admin/redeem_handler.go
++++ b/backend/internal/handler/admin/redeem_handler.go
+@@ -34,8 +34,9 @@
+ 
+ // GenerateRedeemCodesRequest represents generate redeem codes request
+ type GenerateRedeemCodesRequest struct {
++	MaxUses       int        `json:"max_uses" binding:"min=0,max=100000000"`
+ 	Count         int        `json:"count" binding:"required,min=1,max=100"`
+-	Type          string     `json:"type" binding:"required,oneof=balance concurrency subscription invitation"`
++	Type          string     `json:"type" binding:"required,oneof=balance concurrency subscription invitation group_access group_discount balance_gift"`
+ 	Value         float64    `json:"value"`
+ 	GroupID       *int64     `json:"group_id"`      // 订阅类型必填
+ 	ValidityDays  int        `json:"validity_days"` // 订阅类型使用，正数增加/负数退款扣减
+@@ -145,6 +146,7 @@
+ 	executeAdminIdempotentJSON(c, "admin.redeem_codes.generate", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+ 		codes, execErr := h.adminService.GenerateRedeemCodes(ctx, &service.GenerateRedeemCodesInput{
+ 			Count:        req.Count,
++			MaxUses:      req.MaxUses,
+ 			Type:         req.Type,
+ 			Value:        req.Value,
+ 			GroupID:      req.GroupID,
+diff --git a/backend/internal/handler/redeem_handler.go b/backend/internal/handler/redeem_handler.go
+--- a/backend/internal/handler/redeem_handler.go
++++ b/backend/internal/handler/redeem_handler.go
+@@ -59,7 +59,27 @@
+ 		return
+ 	}
+ 
++	if result.Type == service.RedeemTypeGroupDiscount {
++		response.Success(c, groupDiscountResponse(result))
++		return
++	}
++	if result.Type == service.RedeemTypeGroupAccess {
++		response.Success(c, gin.H{
++			"type": result.Type, "value": 0, "group_id": result.Group.ID, "group_name": result.Group.Name,
++			"message": "已开通「" + result.Group.Name + "」权限，请前往「API 密钥」选择该分组。",
++		})
++		return
++	}
+ 	response.Success(c, dto.RedeemCodeFromService(result).Localized(c.GetHeader("Accept-Language")))
++}
++
++func groupDiscountResponse(result *service.RedeemCode) gin.H {
++	rate := strconv.FormatFloat(result.Value, 'f', -1, 64)
++	return gin.H{
++		"type": result.Type, "value": 0, "group_id": result.Group.ID, "group_name": result.Group.Name,
++		"rate_multiplier": result.Value,
++		"message":         "「" + result.Group.Name + "」的专属倍率已生效，当前为 " + rate + " 倍。仅限本账号使用该分组时生效。",
++	}
+ }
+ 
+ // GetHistory returns the user's redemption history
+diff --git a/backend/internal/repository/redeem_code_repo.go b/backend/internal/repository/redeem_code_repo.go
+--- a/backend/internal/repository/redeem_code_repo.go
++++ b/backend/internal/repository/redeem_code_repo.go
+@@ -8,6 +8,7 @@
+ 	dbent "github.com/Wei-Shaw/sub2api/ent"
+ 	"github.com/Wei-Shaw/sub2api/ent/redeemcode"
+ 	"github.com/Wei-Shaw/sub2api/ent/user"
++	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+ 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+ 	"github.com/Wei-Shaw/sub2api/internal/service"
+ 
+@@ -283,6 +284,9 @@
+ 	}
+ 	if fields.TouchesUsedSensitiveFields() {
+ 		for _, code := range existing {
++			if fields.GroupID.Set && (code.Type == service.RedeemTypeGroupAccess || code.Type == service.RedeemTypeGroupDiscount) {
++				return 0, infraerrors.BadRequest("SHARED_GROUP_IMMUTABLE", "issue a new shared code to change its group")
++			}
+ 			if code.Status == service.StatusUsed {
+ 				return 0, service.ErrRedeemCodeUsed
+ 			}
+diff --git a/backend/internal/repository/redeem_shared_postgres_test.go b/backend/internal/repository/redeem_shared_postgres_test.go
+new file mode 100644
+--- /dev/null
++++ b/backend/internal/repository/redeem_shared_postgres_test.go
+@@ -0,0 +1,140 @@
++//go:build redeem_pg
++
++package repository
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"fmt"
++	"os"
++	"strconv"
++	"testing"
++	"time"
++
++	"entgo.io/ent/dialect"
++	entsql "entgo.io/ent/dialect/sql"
++	dbent "github.com/Wei-Shaw/sub2api/ent"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	_ "github.com/lib/pq"
++	"github.com/stretchr/testify/require"
++)
++
++// Only run against a new, disposable local database. The official migration
++// runner installs the whole upstream schema. This fixture never drops tables.
++func TestRedeemSharedPostgres(t *testing.T) {
++	port, err := strconv.Atoi(os.Getenv("REDEEM_TEST_PORT"))
++	require.NoError(t, err)
++	require.True(t, port > 1023 && port <= 65535)
++	db, err := sql.Open("postgres", fmt.Sprintf("host=127.0.0.1 port=%d user=redeem_fixture dbname=redeem_fixture sslmode=disable connect_timeout=3", port))
++	require.NoError(t, err)
++	defer db.Close()
++	db.SetMaxOpenConns(12)
++	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
++	defer cancel()
++	var count int
++	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pg_class WHERE relnamespace='public'::regnamespace").Scan(&count))
++	require.Zero(t, count, "use an empty disposable test database")
++	require.NoError(t, ApplyMigrations(ctx, db))
++	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
++	defer client.Close()
++	repo := NewRedeemCodeRepository(client)
++	s := service.NewRedeemService(repo, NewUserRepository(client, db), nil, nil, nil, client, nil, nil)
++	ids := make([]int64, 16)
++	for i := range ids {
++		ids[i] = client.User.Create().SetEmail(fmt.Sprintf("redeem%d@example.invalid", i)).SetPasswordHash("fixture").SetStatus(service.StatusActive).SetBalance(2).SaveX(ctx).ID
++	}
++	const code = "GIFT-0123456789ABCDEF0123"
++	offer := client.PromoCode.Create().SetCode(code).SetBonusAmount(1.25).SetMaxUses(0).SetExpiresAt(time.Now().Add(time.Hour)).SetNotes("余额活动 · 每账号限领一次").SetStatus(service.PromoCodeStatusActive).SaveX(ctx)
++	exec := func(q string, args ...any) {
++		t.Helper()
++		_, err := db.ExecContext(ctx, q, args...)
++		require.NoError(t, err)
++	}
++	// Force the final receipt write to fail. All previous changes must roll back.
++	exec("ALTER TABLE redeem_codes ADD CONSTRAINT fixture_block CHECK(type <> 'admin_balance')")
++	_, err = s.Redeem(ctx, ids[0], code)
++	require.ErrorContains(t, err, "fixture_block")
++	require.Equal(t, 2.0, client.User.GetX(ctx, ids[0]).Balance)
++	require.Zero(t, client.PromoCode.GetX(ctx, offer.ID).UsedCount)
++	require.Zero(t, client.PromoCodeUsage.Query().CountX(ctx))
++	exec("ALTER TABLE redeem_codes DROP CONSTRAINT fixture_block")
++	concurrent := func(input string, n int) []error {
++		done := make(chan error, n)
++		start := make(chan struct{})
++		for i := range n {
++			go func(uid int64) { <-start; _, e := s.Redeem(ctx, uid, input); done <- e }(ids[i%len(ids)])
++		}
++		close(start)
++		errs := make([]error, n)
++		for i := range errs {
++			errs[i] = <-done
++		}
++		return errs
++	}
++	claimed := 0
++	for _, e := range concurrent(code, 64) {
++		if e == nil {
++			claimed++
++		} else {
++			require.ErrorIs(t, e, service.ErrRedeemCodeUsed)
++		}
++	}
++	require.Equal(t, 16, claimed)
++	require.Equal(t, 16, client.PromoCode.GetX(ctx, offer.ID).UsedCount)
++	for _, uid := range ids {
++		u := client.User.GetX(ctx, uid)
++		require.Equal(t, 3.25, u.Balance)
++		require.Zero(t, u.TotalRecharged)
++	}
++	const limited = "GIFT-ABCDEF0123456789ABCD"
++	second := client.PromoCode.Create().SetCode(limited).SetBonusAmount(.5).SetMaxUses(3).SetExpiresAt(time.Now().Add(time.Hour)).SetNotes(*offer.Notes).SetStatus(service.PromoCodeStatusActive).SaveX(ctx)
++	claimed = 0
++	for _, e := range concurrent(limited, 32) {
++		if e == nil {
++			claimed++
++		} else {
++			require.True(t, errors.Is(e, service.ErrRedeemCodeUsed) || errors.Is(e, service.ErrPromoCodeMaxUsed), "%v", e)
++		}
++	}
++	require.Equal(t, 3, claimed)
++	require.Equal(t, 3, client.PromoCode.GetX(ctx, second.ID).UsedCount)
++	client.PromoCode.UpdateOneID(second.ID).SetStatus(service.PromoCodeStatusDisabled).ExecX(ctx)
++	_, err = s.Redeem(ctx, ids[0], limited)
++	require.ErrorIs(t, err, service.ErrRedeemCodeNotFound)
++	g := client.Group.Create().SetName("Sample").SetRateMultiplier(1.5).SetSubscriptionType(service.SubscriptionTypeStandard).SetStatus(service.StatusActive).SetIsExclusive(false).SaveX(ctx)
++	pass := &service.RedeemCode{Code: fmt.Sprintf("GP-%d-ABCDEF0123456789ABCDEF", g.ID), Type: service.RedeemTypeGroupDiscount, GroupID: &g.ID, Value: .75, Status: service.StatusUnused}
++	require.NoError(t, repo.Create(ctx, pass))
++	exec("INSERT INTO user_group_rate_multipliers(user_id,group_id,rate_multiplier,rpm_override) VALUES($1,$3,0.50,17),($2,$3,NULL,23)", ids[0], ids[1], g.ID)
++	for _, e := range concurrent(pass.Code, 48) {
++		require.NoError(t, e)
++	}
++	for i, uid := range ids {
++		var rate float64
++		var rpm int
++		require.NoError(t, db.QueryRowContext(ctx, "SELECT rate_multiplier,COALESCE(rpm_override,0) FROM user_group_rate_multipliers WHERE user_id=$1 AND group_id=$2", uid, g.ID).Scan(&rate, &rpm))
++		if i == 0 {
++			require.Equal(t, .5, rate)
++		} else {
++			require.Equal(t, .75, rate)
++		}
++		require.Equal(t, map[int]int{0: 17, 1: 23}[i], rpm)
++	}
++	target := client.Group.Create().SetName("Private").SetSubscriptionType(service.SubscriptionTypeStandard).SetStatus(service.StatusActive).SetIsExclusive(true).SaveX(ctx)
++	access := &service.RedeemCode{Code: fmt.Sprintf("GP-%d-ABCDEF0123456789ABCDEF", target.ID), Type: service.RedeemTypeGroupAccess, GroupID: &target.ID, Status: service.StatusUnused}
++	require.NoError(t, repo.Create(ctx, access))
++	for _, e := range concurrent(access.Code, 32) {
++		require.NoError(t, e)
++	}
++	require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM user_allowed_groups WHERE group_id=$1", target.ID).Scan(&count))
++	require.Equal(t, 16, count)
++	_, err = repo.BatchUpdate(ctx, []int64{access.ID, pass.ID}, service.RedeemCodeBatchUpdateFields{GroupID: service.NullableInt64Update{Set: true}})
++	require.Error(t, err)
++	require.Equal(t, target.ID, *client.RedeemCode.GetX(ctx, access.ID).GroupID)
++	disabled := service.StatusDisabled
++	_, err = repo.BatchUpdate(ctx, []int64{access.ID}, service.RedeemCodeBatchUpdateFields{Status: &disabled})
++	require.NoError(t, err)
++	_, err = s.Redeem(ctx, ids[0], access.Code)
++	require.Error(t, err)
++	t.Log("64 gift claims, 32 limited claims, 48 discount claims, 32 access claims and receipt rollback passed")
++}
+diff --git a/backend/internal/service/admin_service.go b/backend/internal/service/admin_service.go
+--- a/backend/internal/service/admin_service.go
++++ b/backend/internal/service/admin_service.go
+@@ -567,6 +567,7 @@
+ }
+ 
+ type GenerateRedeemCodesInput struct {
++	MaxUses      int // 0 means no global limit for a shared balance campaign
+ 	Count        int
+ 	Type         string
+ 	Value        float64
+diff --git a/backend/internal/service/admin_user.go b/backend/internal/service/admin_user.go
+--- a/backend/internal/service/admin_user.go
++++ b/backend/internal/service/admin_user.go
+@@ -1272,6 +1272,13 @@
+ 		return nil, ErrRedeemCodeExpired
+ 	}
+ 
++	switch input.Type {
++	case RedeemTypeGroupAccess, RedeemTypeGroupDiscount:
++		return s.generateGroupPass(ctx, input)
++	case RedeemTypeBalanceGift:
++		return s.generateBalanceGift(ctx, input)
++	}
++
+ 	// 如果是订阅类型，验证必须有 GroupID
+ 	if input.Type == RedeemTypeSubscription {
+ 		if input.GroupID == nil {
+diff --git a/backend/internal/service/api_key_auth_cache_impl.go b/backend/internal/service/api_key_auth_cache_impl.go
+--- a/backend/internal/service/api_key_auth_cache_impl.go
++++ b/backend/internal/service/api_key_auth_cache_impl.go
+@@ -120,6 +120,9 @@
+ 			backoff := time.Second
+ 			for {
+ 				err := s.cache.SubscribeAuthCacheInvalidation(subscriberCtx, func(cacheKey string) {
++					if receiveGroupRateInvalidation(cacheKey) {
++						return
++					}
+ 					s.invalidateLocalAuthCache(cacheKey)
+ 				})
+ 				wasConnected := s.authInvalidationConnected.Swap(false)
+diff --git a/backend/internal/service/promo_service.go b/backend/internal/service/promo_service.go
+--- a/backend/internal/service/promo_service.go
++++ b/backend/internal/service/promo_service.go
+@@ -71,6 +71,9 @@
+ 
+ // validatePromoCodeStatus 验证优惠码状态
+ func (s *PromoService) validatePromoCodeStatus(promoCode *PromoCode) error {
++	if balanceGiftCode(promoCode.Code) != "" {
++		return ErrPromoCodeInvalid
++	}
+ 	if !promoCode.CanUse() {
+ 		if promoCode.IsExpired() {
+ 			return ErrPromoCodeExpired
+diff --git a/backend/internal/service/redeem_balance_gift.go b/backend/internal/service/redeem_balance_gift.go
+new file mode 100644
+--- /dev/null
++++ b/backend/internal/service/redeem_balance_gift.go
+@@ -0,0 +1,137 @@
++package service
++
++import (
++	"context"
++	"encoding/hex"
++	"math"
++	"strings"
++	"time"
++
++	"entgo.io/ent/dialect"
++	dbent "github.com/Wei-Shaw/sub2api/ent"
++	"github.com/Wei-Shaw/sub2api/ent/promocode"
++	"github.com/Wei-Shaw/sub2api/ent/promocodeusage"
++	"github.com/Wei-Shaw/sub2api/ent/user"
++	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
++)
++
++const RedeemTypeBalanceGift = "balance_gift"
++
++func (s *adminServiceImpl) generateBalanceGift(ctx context.Context, input *GenerateRedeemCodesInput) ([]RedeemCode, error) {
++	if input.Count != 1 || input.ExpiresAt == nil || input.GroupID != nil || input.ValidityDays != 0 ||
++		input.MaxUses < 0 || input.MaxUses > 100000000 || !(input.Value > 0 && input.Value <= 100000000) ||
++		math.Round(input.Value*100)/100 != input.Value {
++		return nil, infraerrors.BadRequest("INVALID_BALANCE_GIFT", "one expiring campaign, positive amount to cents, optional nonnegative claim limit")
++	}
++	suffix, err := GenerateRedeemCode()
++	if err != nil {
++		return nil, err
++	}
++	code := balanceGiftPrefix + strings.ToUpper(suffix[:20])
++	p, err := s.entClient.PromoCode.Create().SetCode(code).SetBonusAmount(input.Value).
++		SetMaxUses(input.MaxUses).SetNotes(balanceGiftLabel).SetExpiresAt(*input.ExpiresAt).
++		SetStatus(PromoCodeStatusActive).Save(ctx)
++	if err != nil {
++		return nil, err
++	}
++	return []RedeemCode{{ID: p.ID, Code: p.Code, Type: RedeemTypeBalanceGift, Value: p.BonusAmount, Status: StatusUnused,
++		CreatedAt: p.CreatedAt, ExpiresAt: p.ExpiresAt, Notes: balanceGiftLabel}}, nil
++}
++
++const (
++	balanceGiftPrefix = "GIFT-"
++	balanceGiftLabel  = "余额活动 · 每账号限领一次"
++)
++
++func balanceGiftCode(input string) string {
++	input = strings.TrimSpace(input)
++	if len(input) != len(balanceGiftPrefix)+20 {
++		return ""
++	}
++	input = strings.ToUpper(input)
++	suffix, found := strings.CutPrefix(input, balanceGiftPrefix)
++	if !found || len(suffix) != 20 {
++		return ""
++	}
++	if _, err := hex.DecodeString(suffix); err != nil {
++		return ""
++	}
++	return input
++}
++
++// An opt-in, expiring promo in the existing promo ledger. Registration,
++// normal cards and payment fulfillment have no access to this grant path.
++func (s *RedeemService) claimBalanceGift(ctx context.Context, uid int64, code string) (*RedeemCode, error) {
++	if uid <= 0 || s.entClient == nil || code == "" || code != balanceGiftCode(code) {
++		return nil, ErrRedeemCodeNotFound
++	}
++	tx, err := s.entClient.Tx(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer func() { _ = tx.Rollback() }()
++	q := tx.PromoCode.Query().Where(promocode.CodeEQ(code), promocode.NotesEQ(balanceGiftLabel), promocode.StatusEQ(PromoCodeStatusActive), promocode.BonusAmountGT(0), promocode.ExpiresAtNotNil())
++	member := tx.User.Query().Where(user.IDEQ(uid), user.StatusEQ(StatusActive), user.DeletedAtIsNil())
++	if s.entClient.Driver().Dialect() == dialect.Postgres {
++		q.ForUpdate()
++		member.ForUpdate()
++	}
++	offer, err := q.Only(ctx)
++	if dbent.IsNotFound(err) {
++		return nil, ErrRedeemCodeNotFound
++	}
++	if err != nil {
++		return nil, err
++	}
++	if _, err = member.Select(user.FieldID).Only(ctx); dbent.IsNotFound(err) {
++		return nil, ErrRedeemCodeNotFound
++	} else if err != nil {
++		return nil, err
++	}
++	// Check the deadline after waiting for both locks. A queued claim does not reserve a place.
++	now := time.Now().UTC()
++	if offer.ExpiresAt == nil || !now.Before(*offer.ExpiresAt) {
++		return nil, ErrRedeemCodeExpired
++	}
++	used, err := tx.PromoCodeUsage.Query().Where(promocodeusage.PromoCodeIDEQ(offer.ID), promocodeusage.UserIDEQ(uid)).Exist(ctx)
++	if err != nil {
++		return nil, err
++	}
++	if used {
++		return nil, ErrRedeemCodeUsed
++	}
++	if offer.MaxUses < 0 || (offer.MaxUses > 0 && offer.UsedCount >= offer.MaxUses) {
++		return nil, ErrPromoCodeMaxUsed
++	}
++	// The unique (promo_code_id,user_id) is the durable fence even with no Redis.
++	err = tx.PromoCodeUsage.Create().SetUserID(uid).SetPromoCodeID(offer.ID).SetBonusAmount(offer.BonusAmount).SetUsedAt(now).Exec(ctx)
++	if err != nil {
++		return nil, err
++	}
++	if err = tx.PromoCode.UpdateOneID(offer.ID).AddUsedCount(1).Exec(ctx); err != nil {
++		return nil, err
++	}
++	// Gift credit is not paid recharge and earns no referral commission.
++	if err = tx.User.UpdateOneID(uid).AddBalance(offer.BonusAmount).Exec(ctx); err != nil {
++		return nil, err
++	}
++	ref, err := GenerateRedeemCode()
++	if err != nil {
++		return nil, err
++	}
++	// A non-redeemable receipt keeps the existing balance history and never exposes the shared code.
++	receipt, err := tx.RedeemCode.Create().SetCode(ref).SetStatus(StatusUsed).SetType(AdjustmentTypeAdminBalance).
++		SetValue(offer.BonusAmount).SetValidityDays(0).SetNotes("余额活动赠送").SetUsedBy(uid).SetUsedAt(now).Save(ctx)
++	if err != nil {
++		return nil, err
++	}
++	if !time.Now().Before(*offer.ExpiresAt) {
++		return nil, ErrRedeemCodeExpired
++	}
++	if err = tx.Commit(); err != nil {
++		return nil, err
++	}
++	result := &RedeemCode{ID: receipt.ID, Code: ref, Type: RedeemTypeBalance, Value: offer.BonusAmount, Status: StatusUsed, UsedAt: &now, UsedBy: &uid, CreatedAt: receipt.CreatedAt}
++	s.invalidateRedeemCaches(ctx, uid, result)
++	return result, nil
++}
+diff --git a/backend/internal/service/redeem_balance_gift_test.go b/backend/internal/service/redeem_balance_gift_test.go
+new file mode 100644
+--- /dev/null
++++ b/backend/internal/service/redeem_balance_gift_test.go
+@@ -0,0 +1,178 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++
++	"entgo.io/ent/dialect"
++	entsql "entgo.io/ent/dialect/sql"
++	dbent "github.com/Wei-Shaw/sub2api/ent"
++	"github.com/Wei-Shaw/sub2api/ent/enttest"
++	"github.com/Wei-Shaw/sub2api/ent/redeemcode"
++
++	"github.com/stretchr/testify/require"
++	_ "modernc.org/sqlite"
++)
++
++const giftExample = "GIFT-0123456789ABCDEF0123"
++
++type giftFixture struct {
++	db    *sql.DB
++	c     *dbent.Client
++	s     *RedeemService
++	ids   []int64
++	offer *dbent.PromoCode
++}
++
++func newGiftFixture(t *testing.T) giftFixture {
++	t.Helper()
++	db, err := sql.Open("sqlite", ":memory:")
++	require.NoError(t, err)
++	db.SetMaxOpenConns(1)
++	t.Cleanup(func() { _ = db.Close() })
++	_, err = db.Exec("PRAGMA foreign_keys = ON")
++	require.NoError(t, err)
++	c := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(entsql.OpenDB(dialect.SQLite, db))))
++	t.Cleanup(func() { _ = c.Close() })
++	return seedGift(t, db, c)
++}
++
++func seedGift(t *testing.T, db *sql.DB, c *dbent.Client) giftFixture {
++	t.Helper()
++	ctx := context.Background()
++	offer := c.PromoCode.Create().SetCode(giftExample).SetBonusAmount(5).SetMaxUses(0).SetNotes(balanceGiftLabel).SetExpiresAt(time.Now().UTC().Add(time.Hour)).SetStatus(PromoCodeStatusActive).SaveX(ctx)
++	ids := make([]int64, 17)
++	for i := range ids {
++		u := c.User.Create().SetEmail(fmt.Sprintf("gift%d@example.invalid", i)).SetPasswordHash("test").SetBalance(8.25).SetTotalRecharged(3).SetStatus(StatusActive)
++		if i == 16 {
++			u.SetStatus("disabled")
++		}
++		ids[i] = u.SaveX(ctx).ID
++	}
++	return giftFixture{db, c, NewRedeemService(&passCodeRepo{client: c}, passUsers{}, nil, nil, nil, c, nil, nil), ids, offer}
++}
++
++func checkConcurrentGift(t *testing.T, f giftFixture) {
++	t.Helper()
++	ctx := context.Background()
++	replies := make(chan error, 64)
++	start := make(chan struct{})
++	for i := range 64 {
++		uid := f.ids[i%16]
++		go func() {
++			<-start
++			res, err := f.s.Redeem(ctx, uid, "  "+strings.ToLower(giftExample)+" ")
++			if err == nil && (res == nil || res.Type != RedeemTypeBalance || res.Value != 5 || res.Status != StatusUsed || res.Code == giftExample) {
++				err = errors.New("wrong credit result")
++			}
++			replies <- err
++		}()
++	}
++	close(start)
++	var paid, duplicate int
++	for range 64 {
++		err := <-replies
++		if err == nil {
++			paid++
++		} else if errors.Is(err, ErrRedeemCodeUsed) {
++			duplicate++
++		} else {
++			require.NoError(t, err)
++		}
++	}
++	require.Equal(t, 16, paid)
++	require.Equal(t, 48, duplicate)
++	for _, uid := range f.ids[:16] {
++		usr := f.c.User.GetX(ctx, uid)
++		require.Equal(t, 13.25, usr.Balance)
++		require.Equal(t, 3.0, usr.TotalRecharged)
++		card := f.c.RedeemCode.Query().Where(redeemcode.UsedByEQ(uid)).OnlyX(ctx)
++		require.Equal(t, StatusUsed, card.Status)
++		require.Equal(t, AdjustmentTypeAdminBalance, card.Type)
++		require.Equal(t, 5.0, card.Value)
++		require.NotEqual(t, giftExample, card.Code)
++	}
++	require.Equal(t, 16, f.c.PromoCode.GetX(ctx, f.offer.ID).UsedCount)
++	require.Equal(t, 16, f.c.PromoCodeUsage.Query().CountX(ctx))
++	require.Equal(t, 16, f.c.RedeemCode.Query().CountX(ctx))
++	t.Logf("concurrent submissions=%d successful=%d rejected duplicates=%d", paid+duplicate, paid, duplicate)
++}
++
++func TestBalanceGiftConcurrent(t *testing.T) { checkConcurrentGift(t, newGiftFixture(t)) }
++
++func TestBalanceGiftPolicy(t *testing.T) {
++	f := newGiftFixture(t)
++	ctx := context.Background()
++	uid := f.ids[0]
++	deny := func(ctx context.Context, id int64, code string, expected error) {
++		t.Helper()
++		_, err := f.s.Redeem(ctx, id, code)
++		require.ErrorIs(t, err, expected)
++	}
++	deny(ctx, f.ids[16], giftExample, ErrRedeemCodeNotFound)
++	deny(ctx, uid, giftExample+"X", ErrRedeemCodeNotFound)
++	deny(ctx, uid, giftExample[:len(giftExample)-1]+"G", ErrRedeemCodeNotFound)
++	deny(ctx, uid, strings.Replace(giftExample, "0", "1", 1), ErrRedeemCodeNotFound)
++	deny(ctx, 99999999, giftExample, ErrRedeemCodeNotFound)
++	_, err := f.s.RedeemForAdminFulfillment(ctx, uid, giftExample)
++	require.ErrorIs(t, err, ErrRedeemCodeNotFound)
++	_, err = f.s.redeemForPaymentFulfillment(ctx, uid, giftExample)
++	require.ErrorIs(t, err, ErrRedeemCodeNotFound)
++	p := &PromoCode{Code: giftExample, Status: PromoCodeStatusActive, Notes: balanceGiftLabel}
++	require.ErrorIs(t, (&PromoService{}).validatePromoCodeStatus(p), ErrPromoCodeInvalid)
++	p.Notes = "ordinary registration"
++	require.ErrorIs(t, (&PromoService{}).validatePromoCodeStatus(p), ErrPromoCodeInvalid)
++	change := func() *dbent.PromoCodeUpdateOne { return f.c.PromoCode.UpdateOneID(f.offer.ID) }
++	change().SetNotes("normal").SaveX(ctx)
++	deny(ctx, uid, giftExample, ErrRedeemCodeNotFound)
++	change().SetNotes(balanceGiftLabel).SetStatus(PromoCodeStatusDisabled).SaveX(ctx)
++	deny(ctx, uid, giftExample, ErrRedeemCodeNotFound)
++	change().SetStatus(PromoCodeStatusActive).SetMaxUses(4).SetUsedCount(4).SaveX(ctx)
++	deny(ctx, uid, giftExample, ErrPromoCodeMaxUsed)
++	change().SetMaxUses(0).SetUsedCount(0).SetBonusAmount(-1).SaveX(ctx)
++	deny(ctx, uid, giftExample, ErrRedeemCodeNotFound)
++	change().SetBonusAmount(5).ClearExpiresAt().SaveX(ctx)
++	deny(ctx, uid, giftExample, ErrRedeemCodeNotFound)
++	change().SetExpiresAt(time.Now().UTC()).SaveX(ctx)
++	deny(ctx, uid, giftExample, ErrRedeemCodeExpired)
++	change().SetExpiresAt(time.Now().Add(time.Hour)).SaveX(ctx)
++	f.c.User.UpdateOneID(uid).SetStatus("disabled").SaveX(ctx)
++	deny(ctx, uid, giftExample, ErrRedeemCodeNotFound)
++	require.Zero(t, f.c.PromoCodeUsage.Query().CountX(ctx))
++	require.Zero(t, f.c.PromoCode.GetX(ctx, f.offer.ID).UsedCount)
++	require.Equal(t, 8.25, f.c.User.GetX(ctx, uid).Balance)
++}
++
++func TestBalanceGiftFailureAndExpiry(t *testing.T) {
++	f := newGiftFixture(t)
++	ctx := context.Background()
++	uid := f.ids[0]
++	_, err := f.db.Exec("CREATE TRIGGER simulate_failure BEFORE INSERT ON redeem_codes BEGIN SELECT RAISE(ABORT,'fixture issue'); END;")
++	require.NoError(t, err)
++	_, err = f.s.Redeem(ctx, uid, giftExample)
++	require.ErrorContains(t, err, "fixture issue")
++	require.Equal(t, 8.25, f.c.User.GetX(ctx, uid).Balance)
++	require.Zero(t, f.c.PromoCodeUsage.Query().CountX(ctx))
++	require.Zero(t, f.c.PromoCode.GetX(ctx, f.offer.ID).UsedCount)
++	_, err = f.db.Exec("DROP TRIGGER simulate_failure")
++	require.NoError(t, err)
++	result, err := f.s.Redeem(ctx, uid, giftExample)
++	require.NoError(t, err)
++	require.Equal(t, 5.0, result.Value)
++	require.NoError(t, f.c.RedeemCode.DeleteOneID(result.ID).Exec(ctx))
++	_, err = f.s.Redeem(ctx, uid, giftExample)
++	require.ErrorIs(t, err, ErrRedeemCodeUsed)
++	f.c.PromoCode.UpdateOneID(f.offer.ID).SetExpiresAt(time.Now().UTC().Add(-time.Second)).SaveX(ctx)
++	_, err = f.s.Redeem(ctx, f.ids[1], giftExample)
++	require.ErrorIs(t, err, ErrRedeemCodeExpired)
++	require.Equal(t, 13.25, f.c.User.GetX(ctx, uid).Balance)
++	require.Equal(t, 8.25, f.c.User.GetX(ctx, f.ids[1]).Balance)
++	require.Equal(t, 1, f.c.PromoCode.GetX(ctx, f.offer.ID).UsedCount)
++}
+diff --git a/backend/internal/service/redeem_group_access.go b/backend/internal/service/redeem_group_access.go
+new file mode 100644
+--- /dev/null
++++ b/backend/internal/service/redeem_group_access.go
+@@ -0,0 +1,154 @@
++package service
++
++import (
++	"context"
++	"fmt"
++	"log/slog"
++	"strings"
++	"time"
++
++	"entgo.io/ent/dialect"
++	dbent "github.com/Wei-Shaw/sub2api/ent"
++	"github.com/Wei-Shaw/sub2api/ent/group"
++	"github.com/Wei-Shaw/sub2api/ent/redeemcode"
++	"github.com/Wei-Shaw/sub2api/ent/user"
++	"github.com/Wei-Shaw/sub2api/ent/userallowedgroup"
++	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
++)
++
++const (
++	RedeemTypeGroupAccess   = "group_access"
++	RedeemTypeGroupDiscount = "group_discount"
++	groupPassPrefix         = "GP-"
++)
++
++// The group ID is bound to the issued code. Reassigning a pass to another
++// group in a bulk edit must not turn it into a different entitlement.
++func groupPassScope(id int64) string { return fmt.Sprintf("%s%d-", groupPassPrefix, id) }
++
++func (s *adminServiceImpl) generateGroupPass(ctx context.Context, input *GenerateRedeemCodesInput) ([]RedeemCode, error) {
++	if input.GroupID == nil || *input.GroupID <= 0 || input.Count != 1 || input.ValidityDays != 0 || input.MaxUses != 0 {
++		return nil, infraerrors.BadRequest("INVALID_GROUP_PASS", "one shared code requires one group and no subscription duration")
++	}
++	g, err := s.groupRepo.GetByID(ctx, *input.GroupID)
++	if err != nil {
++		return nil, err
++	}
++	scope := groupPassScope(*input.GroupID)
++	discount := input.Type == RedeemTypeGroupDiscount
++	if g == nil || g.ID != *input.GroupID || !g.IsActive() || g.IsExclusive == discount ||
++		g.SubscriptionType != SubscriptionTypeStandard || len(scope)+20 > 32 {
++		return nil, infraerrors.BadRequest("GROUP_PASS_UNAVAILABLE", "choose an active standard group with the correct visibility")
++	}
++	label := "多人分组通行码"
++	if discount {
++		if !validGroupDiscount(input.Value) || !(input.Value < g.RateMultiplier) {
++			return nil, infraerrors.BadRequest("GROUP_DISCOUNT_INVALID", "enter a positive rate below the public multiplier, up to four decimals")
++		}
++		label = "多人分组优惠码"
++	} else if input.Value != 0 || input.Type != RedeemTypeGroupAccess {
++		return nil, infraerrors.BadRequest("GROUP_ACCESS_INVALID", "access codes must have zero value")
++	}
++	random, err := GenerateRedeemCode()
++	if err != nil {
++		return nil, err
++	}
++	pass := RedeemCode{
++		Code: scope + strings.ToUpper(random[:32-len(scope)]), Type: input.Type, GroupID: input.GroupID,
++		Status: StatusUnused, ExpiresAt: input.ExpiresAt, Notes: label + " · " + g.Name, Value: input.Value,
++	}
++	if err := s.redeemCodeRepo.Create(ctx, &pass); err != nil {
++		return nil, err
++	}
++	return []RedeemCode{pass}, nil
++}
++
++// Only explicit discount passes can set a personal multiplier. Neither class of
++// reusable pass is consumed or routed through balance or affiliate fulfillment.
++func (s *RedeemService) claimGroupPass(ctx context.Context, userID int64, pass *RedeemCode) (*RedeemCode, error) {
++	discount := pass.Type == RedeemTypeGroupDiscount
++	if pass.GroupID == nil || *pass.GroupID <= 0 || !strings.HasPrefix(pass.Code, groupPassScope(*pass.GroupID)) ||
++		pass.UsedAt != nil || pass.UsedBy != nil || pass.ValidityDays != 0 ||
++		(!discount && (pass.Type != RedeemTypeGroupAccess || pass.Value != 0)) ||
++		(discount && !validGroupDiscount(pass.Value)) {
++		return nil, ErrRedeemCodeNotFound
++	}
++	gid := *pass.GroupID
++	tx, err := s.entClient.Tx(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer func() { _ = tx.Rollback() }()
++	q := tx.RedeemCode.Query().Where(redeemcode.IDEQ(pass.ID), redeemcode.CodeEQ(pass.Code),
++		redeemcode.TypeEQ(pass.Type), redeemcode.StatusEQ(StatusUnused),
++		redeemcode.UsedByIsNil(), redeemcode.UsedAtIsNil(), redeemcode.GroupIDEQ(gid),
++		redeemcode.ValueEQ(pass.Value), redeemcode.ValidityDaysEQ(0))
++	uq := tx.User.Query().Where(user.IDEQ(userID), user.StatusEQ(StatusActive), user.DeletedAtIsNil())
++	gq := tx.Group.Query().Where(group.IDEQ(gid), group.StatusEQ(StatusActive), group.DeletedAtIsNil(),
++		group.IsExclusiveEQ(!discount), group.SubscriptionTypeEQ(SubscriptionTypeStandard))
++	if s.entClient.Driver().Dialect() == dialect.Postgres {
++		q.ForShare()
++		uq.ForShare()
++		gq.ForShare()
++	}
++	current, err := q.Select(redeemcode.FieldID, redeemcode.FieldExpiresAt).Only(ctx)
++	if dbent.IsNotFound(err) {
++		return nil, ErrRedeemCodeNotFound
++	}
++	if err != nil {
++		return nil, err
++	}
++	member, err := uq.Select(user.FieldID, user.FieldRestrictPublicGroups).Only(ctx)
++	if dbent.IsNotFound(err) {
++		return nil, ErrRedeemCodeNotFound
++	}
++	if err != nil {
++		return nil, err
++	}
++	subject := &User{ID: userID, RestrictPublicGroups: member.RestrictPublicGroups}
++	target, err := gq.Select(group.FieldID, group.FieldName, group.FieldRateMultiplier).Only(ctx)
++	if dbent.IsNotFound(err) {
++		return nil, ErrRedeemCodeNotFound
++	}
++	if err != nil {
++		return nil, err
++	}
++	if current.ExpiresAt != nil && !current.ExpiresAt.After(time.Now()) {
++		return nil, ErrRedeemCodeExpired
++	}
++	if discount {
++		if subject.RestrictPublicGroups {
++			allowed := tx.UserAllowedGroup.Query().Where(userallowedgroup.UserIDEQ(userID), userallowedgroup.GroupIDEQ(gid))
++			if s.entClient.Driver().Dialect() == dialect.Postgres {
++				allowed.ForShare()
++			}
++			if _, err := allowed.Only(ctx); dbent.IsNotFound(err) {
++				return nil, ErrRedeemCodeNotFound
++			} else if err != nil {
++				return nil, err
++			}
++			subject.AllowedGroups = []int64{gid}
++		}
++		if !subject.CanBindGroup(gid, false) || !(pass.Value < target.RateMultiplier) {
++			return nil, ErrRedeemCodeNotFound
++		}
++		if current.ExpiresAt != nil && !current.ExpiresAt.After(time.Now()) {
++			return nil, ErrRedeemCodeExpired
++		}
++		return s.applyGroupDiscount(ctx, tx, userID, pass, &Group{ID: gid, Name: target.Name}, current.ExpiresAt)
++	}
++	if err := s.userRepo.AddGroupToAllowedGroups(dbent.NewTxContext(ctx, tx), userID, gid); err != nil {
++		return nil, err
++	}
++	if current.ExpiresAt != nil && !current.ExpiresAt.After(time.Now()) {
++		return nil, ErrRedeemCodeExpired
++	}
++	if err := tx.Commit(); err != nil {
++		return nil, err
++	}
++	if s.authCacheInvalidator != nil {
++		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
++	}
++	slog.Info("group_access.redeemed", "pass_id", pass.ID, "user_id", userID, "group_id", gid)
++	return &RedeemCode{ID: pass.ID, Type: RedeemTypeGroupAccess, GroupID: &gid, Group: &Group{ID: gid, Name: target.Name}}, nil
++}
+diff --git a/backend/internal/service/redeem_group_access_test.go b/backend/internal/service/redeem_group_access_test.go
+new file mode 100644
+--- /dev/null
++++ b/backend/internal/service/redeem_group_access_test.go
+@@ -0,0 +1,116 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"database/sql"
++	"entgo.io/ent/dialect"
++	entsql "entgo.io/ent/dialect/sql"
++	"fmt"
++	dbent "github.com/Wei-Shaw/sub2api/ent"
++	"github.com/Wei-Shaw/sub2api/ent/enttest"
++	"github.com/Wei-Shaw/sub2api/ent/userallowedgroup"
++	"github.com/stretchr/testify/require"
++	_ "modernc.org/sqlite"
++	"testing"
++	"time"
++)
++
++type passGroupRepo struct {
++	GroupRepository
++	g *Group
++}
++
++func (r passGroupRepo) GetByID(context.Context, int64) (*Group, error) { return r.g, nil }
++
++type passCodeRepo struct {
++	RedeemCodeRepository
++	client *dbent.Client
++	master RedeemCode
++}
++
++func (r *passCodeRepo) Create(ctx context.Context, c *RedeemCode) error {
++	row, err := r.client.RedeemCode.Create().SetCode(c.Code).SetType(c.Type).SetValue(c.Value).SetGroupID(*c.GroupID).SetStatus(c.Status).SetValidityDays(c.ValidityDays).Save(ctx)
++	if err != nil {
++		return err
++	}
++	c.ID = row.ID
++	r.master = *c
++	return nil
++}
++func (r *passCodeRepo) GetByCode(_ context.Context, c string) (*RedeemCode, error) {
++	if c != r.master.Code {
++		return nil, ErrRedeemCodeNotFound
++	}
++	copy := r.master
++	return &copy, nil
++}
++
++type passUsers struct{ UserRepository }
++
++func (passUsers) AddGroupToAllowedGroups(ctx context.Context, uid, gid int64) error {
++	return dbent.TxFromContext(ctx).UserAllowedGroup.Create().SetUserID(uid).SetGroupID(gid).
++		OnConflictColumns(userallowedgroup.FieldUserID, userallowedgroup.FieldGroupID).DoNothing().Exec(ctx)
++}
++func TestRedeemGroupPass(t *testing.T) {
++	db, err := sql.Open("sqlite", "file:passGrant?mode=memory&cache=shared")
++	require.NoError(t, err)
++	db.SetMaxOpenConns(1)
++	t.Cleanup(func() { _ = db.Close() })
++	_, err = db.Exec("PRAGMA foreign_keys = ON")
++	require.NoError(t, err)
++	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(entsql.OpenDB(dialect.SQLite, db))))
++	t.Cleanup(func() { _ = client.Close() })
++	ctx := context.Background()
++	target := client.Group.Create().SetName("Example").SetIsExclusive(true).SetStatus(StatusActive).SetSubscriptionType(SubscriptionTypeStandard).SaveX(ctx)
++	other := client.Group.Create().SetName("Original").SetIsExclusive(true).SaveX(ctx)
++	var ids []int64
++	for i := range 4 {
++		u := client.User.Create().SetEmail(fmt.Sprintf("member%d@example.invalid", i)).SetPasswordHash("fixture").SetBalance(9).SetStatus(StatusActive).SaveX(ctx)
++		ids = append(ids, u.ID)
++	}
++	client.UserAllowedGroup.Create().SetUserID(ids[0]).SetGroupID(other.ID).SaveX(ctx)
++	repo := &passCodeRepo{client: client}
++	group := &Group{ID: target.ID, Name: target.Name, IsExclusive: true, SubscriptionType: SubscriptionTypeStandard, Status: StatusActive}
++	admin := &adminServiceImpl{groupRepo: passGroupRepo{g: group}, redeemCodeRepo: repo}
++	in := &GenerateRedeemCodesInput{Count: 1, Type: RedeemTypeGroupAccess, GroupID: &target.ID}
++	in.Value = 1
++	_, err = admin.GenerateRedeemCodes(ctx, in)
++	require.Error(t, err)
++	in.Value = 0
++	issued, err := admin.GenerateRedeemCodes(ctx, in)
++	require.NoError(t, err)
++	code := issued[0].Code
++	svc := NewRedeemService(repo, passUsers{}, nil, nil, nil, client, nil, nil)
++	_, err = svc.Redeem(ctx, ids[0], code+"x")
++	require.ErrorIs(t, err, ErrRedeemCodeNotFound)
++	for _, uid := range []int64{ids[0], ids[1], ids[0]} {
++		receipt, err := svc.Redeem(ctx, uid, code)
++		require.NoError(t, err)
++		require.Equal(t, target.ID, receipt.Group.ID)
++		require.Empty(t, receipt.Code)
++		require.Equal(t, 9.0, client.User.GetX(ctx, uid).Balance)
++	}
++	require.Equal(t, StatusUnused, client.RedeemCode.GetX(ctx, issued[0].ID).Status)
++	client.User.UpdateOneID(ids[2]).SetStatus("disabled").ExecX(ctx)
++	_, err = svc.Redeem(ctx, ids[2], code)
++	require.Error(t, err)
++	_, err = svc.RedeemForAdminFulfillment(ctx, ids[3], code)
++	require.Error(t, err)
++	client.Group.UpdateOneID(target.ID).SetIsExclusive(false).ExecX(ctx)
++	_, err = svc.Redeem(ctx, ids[3], code)
++	require.Error(t, err)
++	client.Group.UpdateOneID(target.ID).SetIsExclusive(true).ExecX(ctx)
++	client.RedeemCode.UpdateOneID(issued[0].ID).SetGroupID(other.ID).ExecX(ctx)
++	_, err = svc.Redeem(ctx, ids[3], code)
++	require.Error(t, err)
++	client.RedeemCode.UpdateOneID(issued[0].ID).SetGroupID(target.ID).SetExpiresAt(time.Now().Add(-time.Minute)).ExecX(ctx)
++	_, err = svc.Redeem(ctx, ids[3], code)
++	require.ErrorIs(t, err, ErrRedeemCodeExpired)
++	client.RedeemCode.UpdateOneID(issued[0].ID).ClearExpiresAt().SetStatus(StatusExpired).ExecX(ctx)
++	_, err = svc.Redeem(ctx, ids[3], code)
++	require.Error(t, err)
++	require.Len(t, client.UserAllowedGroup.Query().AllX(ctx), 3)
++	require.Len(t, client.UserAllowedGroup.Query().Where(userallowedgroup.GroupIDEQ(target.ID)).AllX(ctx), 2)
++}
+diff --git a/backend/internal/service/redeem_group_discount.go b/backend/internal/service/redeem_group_discount.go
+new file mode 100644
+--- /dev/null
++++ b/backend/internal/service/redeem_group_discount.go
+@@ -0,0 +1,115 @@
++package service
++
++import (
++	"context"
++	"fmt"
++	"log/slog"
++	"math"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	dbent "github.com/Wei-Shaw/sub2api/ent"
++)
++
++// Match the precision of user_group_rate_multipliers.rate_multiplier. Never
++// round a malformed code into a different price (in particular, a free rate).
++func validGroupDiscount(rate float64) bool {
++	return rate > 0 && rate < 1e6 && math.Round(rate*1e4)/1e4 == rate
++}
++
++// The caller has already locked and checked the pass, user and public group.
++// The unique user/group pair is the receipt. An equal or better rate is a true
++// no-op, including its timestamp. Never replace an independent RPM override.
++func (s *RedeemService) applyGroupDiscount(ctx context.Context, tx *dbent.Tx, uid int64, pass *RedeemCode, target *Group, expiresAt *time.Time) (*RedeemCode, error) {
++	gid := target.ID
++	db := tx.Client()
++	res, err := db.ExecContext(ctx, `INSERT INTO user_group_rate_multipliers
++		(user_id, group_id, rate_multiplier, created_at, updated_at)
++		VALUES ($1, $2, $3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
++		ON CONFLICT (user_id, group_id) DO UPDATE
++		SET rate_multiplier = excluded.rate_multiplier, updated_at = CURRENT_TIMESTAMP
++		WHERE user_group_rate_multipliers.rate_multiplier IS NULL
++		   OR user_group_rate_multipliers.rate_multiplier > excluded.rate_multiplier`, uid, gid, pass.Value)
++	if err != nil {
++		return nil, err
++	}
++	changed, err := res.RowsAffected()
++	if err != nil {
++		return nil, err
++	}
++	actual := pass.Value
++	if changed == 0 {
++		// ON CONFLICT holds the row lock even if the predicate skipped the update.
++		rows, err := db.QueryContext(ctx, `SELECT rate_multiplier FROM user_group_rate_multipliers
++			WHERE user_id = $1 AND group_id = $2`, uid, gid)
++		if err != nil {
++			return nil, err
++		}
++		defer rows.Close()
++		if !rows.Next() {
++			if err := rows.Err(); err != nil {
++				return nil, err
++			}
++			return nil, ErrRedeemCodeNotFound
++		}
++		if err := rows.Scan(&actual); err != nil {
++			return nil, err
++		}
++		if err := rows.Close(); err != nil {
++			return nil, err
++		}
++	}
++	if expiresAt != nil && !expiresAt.After(time.Now()) {
++		return nil, ErrRedeemCodeExpired
++	}
++	if err := tx.Commit(); err != nil {
++		return nil, err
++	}
++	// The API key's permissions and balance have not changed. Refresh only the
++	// pricing lookup, synchronously before responding to the caller.
++	groupRateGeneration(uid, gid).Add(1)
++	if publisher, ok := s.authCacheInvalidator.(interface {
++		publishGroupRateInvalidation(context.Context, int64, int64)
++	}); ok && changed != 0 {
++		publisher.publishGroupRateInvalidation(ctx, uid, gid)
++	}
++	slog.Info("group_discount.redeemed", "pass_id", pass.ID, "user_id", uid, "group_id", gid, "changed", changed != 0)
++	return &RedeemCode{ID: pass.ID, Type: RedeemTypeGroupDiscount, GroupID: &gid, Group: target, Value: actual}, nil
++}
++
++// Fixed-size generations are shared by both gateways. A hash collision can
++// only cause a cache miss. The actual cache key always includes both IDs.
++var groupRateGenerations [4096]atomic.Uint64
++
++func groupRateGeneration(uid, gid int64) *atomic.Uint64 {
++	return &groupRateGenerations[(uint64(uid)*31^uint64(gid))%uint64(len(groupRateGenerations))]
++}
++
++const groupRatePrefix = "group-rate:"
++
++func (s *APIKeyService) publishGroupRateInvalidation(ctx context.Context, uid, gid int64) {
++	if s == nil || s.cache == nil {
++		return
++	}
++	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
++	defer cancel()
++	if err := s.cache.PublishAuthCacheInvalidation(notifyCtx, fmt.Sprintf("%s%d:%d", groupRatePrefix, uid, gid)); err != nil {
++		slog.Warn("group_discount.invalidation_failed", "user_id", uid, "group_id", gid)
++	}
++}
++
++func receiveGroupRateInvalidation(key string) bool {
++	pair, ok := strings.CutPrefix(key, groupRatePrefix)
++	if !ok {
++		return false
++	}
++	user, group, ok := strings.Cut(pair, ":")
++	uid, e1 := strconv.ParseInt(user, 10, 64)
++	gid, e2 := strconv.ParseInt(group, 10, 64)
++	if ok && e1 == nil && e2 == nil && uid > 0 && gid > 0 {
++		groupRateGeneration(uid, gid).Add(1)
++	}
++	return true
++}
+diff --git a/backend/internal/service/redeem_group_discount_test.go b/backend/internal/service/redeem_group_discount_test.go
+new file mode 100644
+--- /dev/null
++++ b/backend/internal/service/redeem_group_discount_test.go
+@@ -0,0 +1,244 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"database/sql"
++	"fmt"
++	"math"
++	"sync"
++	"testing"
++	"time"
++
++	"entgo.io/ent/dialect"
++	entsql "entgo.io/ent/dialect/sql"
++	dbent "github.com/Wei-Shaw/sub2api/ent"
++	"github.com/Wei-Shaw/sub2api/ent/enttest"
++	"github.com/stretchr/testify/require"
++	_ "modernc.org/sqlite"
++)
++
++type discountRates struct {
++	UserGroupRateRepository
++	db *sql.DB
++}
++
++func (r discountRates) GetByUserAndGroup(ctx context.Context, uid, gid int64) (*float64, error) {
++	var rate sql.NullFloat64
++	err := r.db.QueryRowContext(ctx, "SELECT rate_multiplier FROM user_group_rate_multipliers WHERE user_id=$1 AND group_id=$2", uid, gid).Scan(&rate)
++	if err == sql.ErrNoRows || (err == nil && !rate.Valid) {
++		return nil, nil
++	}
++	return &rate.Float64, err
++}
++
++type discountBroadcast struct {
++	APIKeyCache
++	messages []string
++}
++
++func (c *discountBroadcast) PublishAuthCacheInvalidation(_ context.Context, key string) error {
++	c.messages = append(c.messages, key)
++	return nil
++}
++
++type discountFixture struct {
++	db         *sql.DB
++	client     *dbent.Client
++	gid, other int64
++	ids        []int64
++	svc        *RedeemService
++	repo       *passCodeRepo
++	code       string
++}
++
++func newDiscountFixture(t *testing.T) *discountFixture {
++	t.Helper()
++	ctx := context.Background()
++	db, err := sql.Open("sqlite", ":memory:")
++	require.NoError(t, err)
++	db.SetMaxOpenConns(1)
++	t.Cleanup(func() { _ = db.Close() })
++	_, err = db.Exec("PRAGMA foreign_keys=ON")
++	require.NoError(t, err)
++	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(entsql.OpenDB(dialect.SQLite, db))))
++	t.Cleanup(func() { _ = client.Close() })
++	_, err = db.Exec(`CREATE TABLE user_group_rate_multipliers(
++		user_id INTEGER NOT NULL, group_id INTEGER NOT NULL, rate_multiplier NUMERIC, rpm_override INTEGER,
++		created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL, PRIMARY KEY(user_id,group_id))`)
++	require.NoError(t, err)
++	g := client.Group.Create().SetName("Example").SetIsExclusive(false).SetRateMultiplier(1.50).SetStatus(StatusActive).SetSubscriptionType(SubscriptionTypeStandard).SaveX(ctx)
++	other := client.Group.Create().SetName("Other").SetRateMultiplier(2.25).SetIsExclusive(false).SaveX(ctx)
++	ids := make([]int64, 16)
++	for i := range ids {
++		ids[i] = client.User.Create().SetEmail(fmt.Sprintf("discount%d@example.invalid", i)).SetPasswordHash("test").SetBalance(83).SetConcurrency(6).SetStatus(StatusActive).SaveX(ctx).ID
++	}
++	repo := &passCodeRepo{client: client}
++	pass := &RedeemCode{Code: groupPassScope(g.ID) + "ABCDEF0123456789ABCDEF01", Type: RedeemTypeGroupDiscount, GroupID: &g.ID, Status: StatusUnused, Value: .75}
++	require.NoError(t, repo.Create(ctx, pass))
++	return &discountFixture{db, client, g.ID, other.ID, ids, NewRedeemService(repo, passUsers{}, nil, nil, nil, client, nil, nil), repo, pass.Code}
++}
++
++func (f *discountFixture) seed(t *testing.T, uid, gid int64, rate any, rpm int) {
++	t.Helper()
++	_, err := f.db.Exec(`INSERT INTO user_group_rate_multipliers VALUES($1,$2,$3,$4,'2025-01-01','2025-01-01')`, uid, gid, rate, rpm)
++	require.NoError(t, err)
++}
++
++func TestGroupDiscountSameCodeAndImmediateBilling(t *testing.T) {
++	ctx := context.Background()
++	f := newDiscountFixture(t)
++	uid := f.ids[0]
++	f.seed(t, uid, f.other, .40, 19)
++	f.seed(t, f.ids[1], f.gid, nil, 21)
++	f.seed(t, f.ids[2], f.gid, .50, 60)
++	f.seed(t, f.ids[3], f.gid, 1.10, 13)
++	bus := &discountBroadcast{}
++	f.svc.authCacheInvalidator = &APIKeyService{cache: bus}
++	rates := discountRates{db: f.db}
++	oa := &OpenAIGatewayService{userGroupRateResolver: newUserGroupRateResolver(rates, nil, time.Hour, nil, "")}
++	gw := &GatewayService{userGroupRateResolver: newUserGroupRateResolver(rates, nil, time.Hour, nil, "")}
++	for _, resolve := range []func(context.Context, int64, int64, float64) float64{oa.ResolveUserGroupRateMultiplier, gw.ResolveUserGroupRateMultiplier} {
++		require.Equal(t, 1.50, resolve(ctx, uid, f.gid, 1.50))
++		require.Equal(t, .40, resolve(ctx, uid, f.other, 2.25))
++	}
++	for _, i := range []int{0, 0, 1, 2, 3, 1} {
++		id := f.ids[i]
++		res, err := f.svc.Redeem(ctx, id, f.code)
++		require.NoError(t, err)
++		want := .75
++		if i == 2 {
++			want = .5
++		}
++		require.Equal(t, RedeemTypeGroupDiscount, res.Type)
++		require.Equal(t, want, res.Value)
++		require.Empty(t, res.Code)
++		require.Equal(t, f.gid, res.Group.ID)
++		require.Equal(t, want, oa.ResolveUserGroupRateMultiplier(ctx, id, f.gid, 1.50))
++		require.Equal(t, want, gw.ResolveUserGroupRateMultiplier(ctx, id, f.gid, 1.50))
++		user := f.client.User.GetX(ctx, id)
++		require.Equal(t, 83.0, user.Balance)
++		require.Equal(t, 6, user.Concurrency)
++	}
++	require.Equal(t, 1.50, oa.ResolveUserGroupRateMultiplier(ctx, f.ids[4], f.gid, 1.50))
++	require.Equal(t, .40, gw.ResolveUserGroupRateMultiplier(ctx, uid, f.other, 2.25))
++	require.Len(t, bus.messages, 3)
++	require.Equal(t, fmt.Sprintf("group-rate:%d:%d", uid, f.gid), bus.messages[0])
++	for i, want := range []int{0, 21, 60, 13} {
++		var rpm int
++		require.NoError(t, f.db.QueryRow("SELECT COALESCE(rpm_override,0) FROM user_group_rate_multipliers WHERE user_id=$1 AND group_id=$2", f.ids[i], f.gid).Scan(&rpm))
++		require.Equal(t, want, rpm)
++	}
++	require.Equal(t, 0, f.client.UserAllowedGroup.Query().CountX(ctx))
++	require.Equal(t, 1.50, f.client.Group.GetX(ctx, f.gid).RateMultiplier)
++	require.Equal(t, 0, f.client.UserSubscription.Query().CountX(ctx))
++	pass := f.client.RedeemCode.GetX(ctx, f.repo.master.ID)
++	require.Equal(t, StatusUnused, pass.Status)
++	require.Nil(t, pass.UsedBy)
++	require.Nil(t, pass.UsedAt)
++	require.Equal(t, f.code, pass.Code)
++}
++
++func TestGroupDiscountExistingAndConcurrentClaims(t *testing.T) {
++	f := newDiscountFixture(t)
++	ctx := context.Background()
++	for _, uid := range f.ids[:9] {
++		f.client.UserAllowedGroup.Create().SetUserID(uid).SetGroupID(f.gid).SaveX(ctx)
++		f.seed(t, uid, f.gid, .75, 36)
++	}
++	errs := make(chan error, 48)
++	var wg sync.WaitGroup
++	for i := 0; i < 48; i++ {
++		wg.Add(1)
++		go func(uid int64) {
++			defer wg.Done()
++			_, err := f.svc.Redeem(ctx, uid, f.code)
++			errs <- err
++		}(f.ids[i%16])
++	}
++	wg.Wait()
++	close(errs)
++	for err := range errs {
++		require.NoError(t, err)
++	}
++	var total, unchanged int
++	require.NoError(t, f.db.QueryRow("SELECT COUNT(*),SUM(CASE WHEN updated_at='2025-01-01' AND rpm_override=36 THEN 1 ELSE 0 END) FROM user_group_rate_multipliers WHERE rate_multiplier=.75").Scan(&total, &unchanged))
++	require.Equal(t, 16, total)
++	require.Equal(t, 9, unchanged)
++	require.Equal(t, 9, f.client.UserAllowedGroup.Query().CountX(ctx))
++}
++
++func TestGroupDiscountPolicyAndLockedRecheck(t *testing.T) {
++	f := newDiscountFixture(t)
++	ctx := context.Background()
++	uid := f.ids[0]
++	id := f.repo.master.ID
++	reject := func() {
++		t.Helper()
++		_, err := f.svc.Redeem(ctx, uid, f.code)
++		require.Error(t, err)
++		var n int
++		require.NoError(t, f.db.QueryRow("SELECT COUNT(*) FROM user_group_rate_multipliers").Scan(&n))
++		require.Zero(t, n)
++	}
++	_, err := f.svc.RedeemForAdminFulfillment(ctx, uid, f.code)
++	require.Error(t, err)
++	_, err = f.svc.redeemForPaymentFulfillment(ctx, uid, f.code)
++	require.Error(t, err)
++	_, err = f.svc.Redeem(ctx, uid, f.code+"x")
++	require.Error(t, err)
++	for _, bad := range []float64{0, -.75, .00001, .12345, 1e6, math.NaN(), math.Inf(1)} {
++		f.repo.master.Value = bad
++		reject()
++	}
++	f.repo.master.Value = .75
++	f.client.RedeemCode.UpdateOneID(id).SetValue(.65).ExecX(ctx)
++	reject()
++	f.client.RedeemCode.UpdateOneID(id).SetValue(.75).SetType(RedeemTypeGroupAccess).ExecX(ctx)
++	reject()
++	f.client.RedeemCode.UpdateOneID(id).SetType(RedeemTypeGroupDiscount).SetGroupID(f.other).ExecX(ctx)
++	reject()
++	f.repo.master.GroupID = &f.other
++	reject()
++	f.repo.master.GroupID = &f.gid
++	f.client.RedeemCode.UpdateOneID(id).SetGroupID(f.gid).SetStatus("disabled").ExecX(ctx)
++	reject()
++	f.client.RedeemCode.UpdateOneID(id).SetStatus(StatusUnused).SetExpiresAt(time.Now().Add(-time.Hour)).ExecX(ctx)
++	reject()
++	f.client.RedeemCode.UpdateOneID(id).ClearExpiresAt().SetUsedBy(uid).ExecX(ctx)
++	reject()
++	f.client.RedeemCode.UpdateOneID(id).ClearUsedBy().SetValidityDays(1).ExecX(ctx)
++	reject()
++	f.client.RedeemCode.UpdateOneID(id).SetValidityDays(0).ExecX(ctx)
++	f.client.Group.UpdateOneID(f.gid).SetRateMultiplier(.50).ExecX(ctx)
++	reject()
++	f.client.Group.UpdateOneID(f.gid).SetRateMultiplier(1.50).SetIsExclusive(true).ExecX(ctx)
++	reject()
++	f.client.Group.UpdateOneID(f.gid).SetIsExclusive(false).SetStatus("disabled").ExecX(ctx)
++	reject()
++	f.client.Group.UpdateOneID(f.gid).SetStatus(StatusActive).SetSubscriptionType("subscription").ExecX(ctx)
++	reject()
++	f.client.Group.UpdateOneID(f.gid).SetSubscriptionType(SubscriptionTypeStandard).ExecX(ctx)
++
++	f.client.User.UpdateOneID(uid).SetStatus("disabled").ExecX(ctx)
++	reject()
++	f.client.User.UpdateOneID(uid).SetStatus(StatusActive).SetRestrictPublicGroups(true).ExecX(ctx)
++	reject()
++	f.client.UserAllowedGroup.Create().SetUserID(uid).SetGroupID(f.other).SaveX(ctx)
++	reject()
++	f.client.UserAllowedGroup.Create().SetUserID(uid).SetGroupID(f.gid).SaveX(ctx)
++	_, err = f.svc.Redeem(ctx, uid, f.code)
++	require.NoError(t, err)
++	require.Equal(t, 2, f.client.UserAllowedGroup.Query().CountX(ctx))
++}
++
++func TestGroupDiscountInvalidationMessage(t *testing.T) {
++	v := groupRateGeneration(71, 29)
++	before := v.Load()
++	require.False(t, receiveGroupRateInvalidation("abcd"))
++	require.True(t, receiveGroupRateInvalidation("group-rate:71:29bad"))
++	require.Equal(t, before, v.Load())
++	require.True(t, receiveGroupRateInvalidation("group-rate:71:29"))
++	require.Equal(t, before+1, v.Load())
++}
+diff --git a/backend/internal/service/redeem_service.go b/backend/internal/service/redeem_service.go
+--- a/backend/internal/service/redeem_service.go
++++ b/backend/internal/service/redeem_service.go
+@@ -418,16 +418,30 @@
+ 		}
+ 	}
+ 
+-	// 获取分布式锁，防止同一兑换码并发使用
+-	if !s.acquireRedeemLock(ctx, code) {
++	// Multi-member offers serialize only per member. The database enforces uniqueness.
++	giftCode := balanceGiftCode(code)
++	lockKey := code
++	if giftCode != "" && rateLimitPolicy == enforceRedeemRateLimit {
++		lockKey = fmt.Sprintf("%s:user:%d", giftCode, userID)
++	} else if strings.HasPrefix(code, groupPassPrefix) {
++		lockKey = fmt.Sprintf("%s:user:%d", code, userID)
++	}
++	if !s.acquireRedeemLock(ctx, lockKey) {
+ 		return nil, ErrRedeemCodeLocked
+ 	}
+-	defer s.releaseRedeemLock(ctx, code)
++	defer s.releaseRedeemLock(ctx, lockKey)
+ 
+ 	// 查找兑换码
+ 	redeemCode, err := s.redeemRepo.GetByCode(ctx, code)
+ 	if err != nil {
+ 		if errors.Is(err, ErrRedeemCodeNotFound) {
++			if giftCode != "" && rateLimitPolicy == enforceRedeemRateLimit {
++				receipt, giftErr := s.claimBalanceGift(ctx, userID, giftCode)
++				if giftErr != nil {
++					s.incrementRedeemErrorCount(ctx, userID)
++				}
++				return receipt, giftErr
++			}
+ 			if rateLimitPolicy == enforceRedeemRateLimit {
+ 				s.incrementRedeemErrorCount(ctx, userID)
+ 			}
+@@ -452,6 +466,11 @@
+ 
+ 	// 验证兑换码类型的前置条件。邀请码属于注册流程，不能通过普通兑换接口使用。
+ 	switch redeemCode.Type {
++	case RedeemTypeGroupAccess, RedeemTypeGroupDiscount:
++		if rateLimitPolicy != enforceRedeemRateLimit {
++			return nil, unsupportedRedeemTypeError(redeemCode.Type)
++		}
++		return s.claimGroupPass(ctx, userID, redeemCode)
+ 	case RedeemTypeBalance, RedeemTypeConcurrency:
+ 	case RedeemTypeSubscription:
+ 		if redeemCode.GroupID == nil {
+diff --git a/backend/internal/service/redeem_shared_admin_test.go b/backend/internal/service/redeem_shared_admin_test.go
+new file mode 100644
+--- /dev/null
++++ b/backend/internal/service/redeem_shared_admin_test.go
+@@ -0,0 +1,48 @@
++//go:build unit
++
++package service
++
++import (
++	"context"
++	"github.com/stretchr/testify/require"
++	"testing"
++	"time"
++)
++
++func TestBalanceGiftIssuanceAndQuota(t *testing.T) {
++	f := newGiftFixture(t)
++	ctx := context.Background()
++	admin := &adminServiceImpl{entClient: f.c}
++	expiry := time.Now().Add(time.Hour)
++	input := &GenerateRedeemCodesInput{Type: RedeemTypeBalanceGift, Value: 1.25, Count: 1, MaxUses: 1}
++	_, err := admin.GenerateRedeemCodes(ctx, input)
++	require.Error(t, err)
++	input.ExpiresAt = &expiry
++	out, err := admin.GenerateRedeemCodes(ctx, input)
++	require.NoError(t, err)
++	require.Len(t, out, 1)
++	_, err = f.s.Redeem(ctx, f.ids[0], out[0].Code)
++	require.NoError(t, err)
++	_, err = f.s.Redeem(ctx, f.ids[1], out[0].Code)
++	require.ErrorIs(t, err, ErrPromoCodeMaxUsed)
++	require.Equal(t, 9.5, f.c.User.GetX(ctx, f.ids[0]).Balance)
++	require.Equal(t, 8.25, f.c.User.GetX(ctx, f.ids[1]).Balance)
++}
++func TestGroupDiscountAdminIssue(t *testing.T) {
++	f := newDiscountFixture(t)
++	ctx := context.Background()
++	g := &Group{ID: f.gid, Name: "Example", SubscriptionType: SubscriptionTypeStandard, RateMultiplier: 1.25, Status: StatusActive}
++	admin := &adminServiceImpl{groupRepo: passGroupRepo{g: g}, redeemCodeRepo: f.repo}
++	in := &GenerateRedeemCodesInput{Type: RedeemTypeGroupDiscount, Count: 1, GroupID: &f.gid}
++	for _, bad := range []float64{-1, 0, .12345, 1.25, 2} {
++		in.Value = bad
++		_, err := admin.GenerateRedeemCodes(ctx, in)
++		require.Error(t, err)
++	}
++	in.Value = .75
++	out, err := admin.GenerateRedeemCodes(ctx, in)
++	require.NoError(t, err)
++	require.Len(t, out[0].Code, 32)
++	require.Equal(t, .75, out[0].Value)
++	require.Equal(t, RedeemTypeGroupDiscount, out[0].Type)
++}
+diff --git a/backend/internal/service/user_group_rate_resolver.go b/backend/internal/service/user_group_rate_resolver.go
+--- a/backend/internal/service/user_group_rate_resolver.go
++++ b/backend/internal/service/user_group_rate_resolver.go
+@@ -47,6 +47,11 @@
+ 	}
+ 
+ 	key := fmt.Sprintf("%d:%d", userID, groupID)
++	// Include the generation in BOTH the cache key and the singleflight key.
++	// An older lookup finishing after a claim cannot refill the new generation.
++	if gen := groupRateGeneration(userID, groupID).Load(); gen != 0 {
++		key = fmt.Sprintf("%s:%d", key, gen)
++	}
+ 	if r.cache != nil {
+ 		if cached, ok := r.cache.Get(key); ok {
+ 			if multiplier, castOK := cached.(float64); castOK {
+diff --git a/frontend/src/api/admin/redeem.ts b/frontend/src/api/admin/redeem.ts
+--- a/frontend/src/api/admin/redeem.ts
++++ b/frontend/src/api/admin/redeem.ts
+@@ -70,7 +70,8 @@
+   value: number,
+   groupId?: number | null,
+   validityDays?: number,
+-  expiresInDays?: number | null
++  expiresInDays?: number | null,
++  maxUses?: number
+ ): Promise<RedeemCode[]> {
+   const payload: GenerateRedeemCodesRequest = {
+     count,
+@@ -79,6 +80,8 @@
+   }
+ 
+   // 订阅类型专用字段
++  if (type === 'balance_gift') payload.max_uses = maxUses ?? 0
++  if (type === 'group_access' || type === 'group_discount') payload.group_id = groupId
+   if (type === 'subscription') {
+     payload.group_id = groupId
+     if (validityDays && validityDays > 0) {
+diff --git a/frontend/src/i18n/locales/en/admin/resources.ts b/frontend/src/i18n/locales/en/admin/resources.ts
+--- a/frontend/src/i18n/locales/en/admin/resources.ts
++++ b/frontend/src/i18n/locales/en/admin/resources.ts
+@@ -253,6 +253,12 @@
+       concurrency: 'Concurrency',
+       subscription: 'Subscription',
+       invitation: 'Invitation',
++      giftHint: 'One claim per account. Set an expiry. Manage claims or disable the gift in Promo Codes.',
++      maxClaims: 'Maximum claims (0 means unlimited)',
++      passHint: 'One code for multiple users. Expiry or deactivation stops future claims. Existing grants remain valid.',
++      discountRate: 'Personal rate (below the public rate)',
++      giftExpiry: 'Choose an expiry for this campaign',
++      discountRequired: 'Select a valid group and enter a positive rate below its public rate',
+       invitationHint: 'Invitation codes are used to restrict user registration. They are automatically marked as used after use.',
+       unused: 'Unused',
+       used: 'Used',
+@@ -285,12 +291,12 @@
+       },
+       batchNotesPlaceholder: 'Enter the new note, or leave blank to clear it',
+       clearGroup: 'Clear group',
+-      deleteAllUnused: 'Delete All Unused Codes',
++      deleteAllUnused: 'Delete Unused Single-use Codes',
+       deleteCode: 'Delete Redeem Code',
+       deleteCodeConfirm:
+         'Are you sure you want to delete this redeem code? This action cannot be undone.',
+       deleteAllUnusedConfirm:
+-        'Are you sure you want to delete all unused (active) redeem codes? This action cannot be undone.',
++        'Delete unused single-use codes in this batch? Shared group codes are kept. This cannot be undone.',
+       deleteAll: 'Delete All',
+       generateCodesTitle: 'Generate Redeem Codes',
+       generatedSuccessfully: 'Generated Successfully',
+@@ -318,6 +324,9 @@
+         balance: 'Balance',
+         concurrency: 'Concurrency',
+         subscription: 'Subscription',
++        group_access: 'Shared group access',
++        group_discount: 'Shared group discount',
++        balance_gift: 'Shared balance gift',
+         invitation: 'Invitation',
+         // Admin adjustment types (created when admin modifies user balance/concurrency)
+         admin_balance: 'Balance (Admin)',
+diff --git a/frontend/src/i18n/locales/zh/admin/resources.ts b/frontend/src/i18n/locales/zh/admin/resources.ts
+--- a/frontend/src/i18n/locales/zh/admin/resources.ts
++++ b/frontend/src/i18n/locales/zh/admin/resources.ts
+@@ -259,6 +259,9 @@
+         balance: '余额',
+         concurrency: '并发数',
+         subscription: '订阅',
++        group_access: '多人分组通行码',
++        group_discount: '多人分组优惠码',
++        balance_gift: '多人余额活动码',
+         invitation: '邀请码',
+         // 管理员在用户管理页面调整余额/并发时产生的记录
+         admin_balance: '余额（管理员）',
+@@ -269,6 +272,12 @@
+       concurrency: '并发数',
+       subscription: '订阅',
+       invitation: '邀请码',
++      giftHint: '每个账号只能领取一次。请设置截止时间。生成后在优惠码管理中查看领取记录或停用活动。',
++      maxClaims: '可领取总人数（0 表示不限）',
++      passHint: '多人共用一条码，过期或停用后不能再领。已获得的权限或优惠继续有效。',
++      discountRate: '个人倍率（低于该组公开倍率）',
++      giftExpiry: '请选择活动截止时间',
++      discountRequired: '请选择有效分组并填写低于公开倍率的正数',
+       invitationHint: '邀请码用于限制用户注册，使用后自动标记为已使用。',
+       allTypes: '全部类型',
+       allStatus: '全部状态',
+@@ -292,9 +301,9 @@
+       },
+       batchNotesPlaceholder: '输入新的备注，留空可清空备注',
+       clearGroup: '清空分组',
+-      deleteAllUnused: '删除全部未使用',
++      deleteAllUnused: '清理未使用的单次码',
+       deleteCodeConfirm: '确定要删除此兑换码吗？此操作无法撤销。',
+-      deleteAllUnusedConfirm: '确定要删除全部未使用的兑换码吗？此操作无法撤销。',
++      deleteAllUnusedConfirm: '将删除本批未使用的单次兑换码，保留多人分组码。此操作无法撤销。',
+       deleteAll: '全部删除',
+       generateCodesTitle: '生成兑换码',
+       generatedSuccessfully: '生成成功',
+diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
+--- a/frontend/src/types/index.ts
++++ b/frontend/src/types/index.ts
+@@ -1835,7 +1835,7 @@
+ 
+ // ==================== Usage & Redeem Types ====================
+ 
+-export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation'
++export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation' | 'group_access' | 'group_discount' | 'balance_gift'
+ export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live'
+ export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
+ export type ImageSizeBreakdown = Record<string, number>
+@@ -1986,6 +1986,7 @@
+ }
+ 
+ export interface GenerateRedeemCodesRequest {
++  max_uses?: number
+   count: number
+   type: RedeemCodeType
+   value: number
+diff --git a/frontend/src/views/admin/RedeemView.vue b/frontend/src/views/admin/RedeemView.vue
+--- a/frontend/src/views/admin/RedeemView.vue
++++ b/frontend/src/views/admin/RedeemView.vue
+@@ -131,6 +131,9 @@
+           <template #cell-value="{ value, row }">
+             <span class="text-sm font-medium text-gray-900 dark:text-white">
+               <template v-if="row.type === 'balance'">${{ value.toFixed(2) }}</template>
++              <template v-else-if="row.type === 'group_access' || row.type === 'group_discount'">
++                {{ row.group?.name || ('#' + row.group_id) }}<span v-if="row.type === 'group_discount'"> × {{ value }}</span>
++              </template>
+               <template v-else-if="row.type === 'subscription'">
+                 {{ row.validity_days || 30 }} {{ t('admin.redeem.days') }}
+                 <span v-if="row.group" class="ml-1 text-xs text-gray-500 dark:text-gray-400"
+@@ -277,7 +280,7 @@
+       <div v-if="showGenerateDialog" class="fixed inset-0 z-50 flex items-center justify-center">
+         <div class="fixed inset-0 bg-black/50" @click="showGenerateDialog = false"></div>
+         <div
+-          class="relative z-10 w-full max-w-md rounded-xl bg-white p-6 shadow-xl dark:bg-dark-800"
++          class="relative z-10 max-h-[90vh] w-full max-w-md overflow-y-auto rounded-xl bg-white p-6 shadow-xl dark:bg-dark-800"
+         >
+           <h2 class="mb-4 text-lg font-semibold text-gray-900 dark:text-white">
+             {{ t('admin.redeem.generateCodesTitle') }}
+@@ -288,10 +291,12 @@
+               <Select v-model="generateForm.type" :options="typeOptions" />
+             </div>
+             <!-- 余额/并发类型：显示数值输入 -->
+-            <div v-if="generateForm.type !== 'subscription' && generateForm.type !== 'invitation'">
++            <div v-if="generateForm.type !== 'subscription' && generateForm.type !== 'invitation' && generateForm.type !== 'group_access'">
+               <label class="input-label">
+                 {{
+-                  generateForm.type === 'balance'
++                  generateForm.type === 'group_discount'
++                    ? t('admin.redeem.discountRate')
++                    : generateForm.type === 'balance' || generateForm.type === 'balance_gift'
+                     ? t('admin.redeem.amount')
+                     : t('admin.redeem.columns.value')
+                 }}
+@@ -299,11 +304,21 @@
+               <input
+                 v-model.number="generateForm.value"
+                 type="number"
+-                :step="generateForm.type === 'balance' ? '0.01' : '1'"
+-                :min="generateForm.type === 'balance' ? '0.01' : '1'"
++                :step="generateForm.type === 'group_discount' ? '0.0001' : generateForm.type === 'concurrency' ? '1' : '0.01'"
++                :min="generateForm.type === 'group_discount' ? '0.0001' : generateForm.type === 'concurrency' ? '1' : '0.01'"
+                 required
+                 class="input"
+               />
++            </div>
++            <div v-if="isGroupPass" class="space-y-2">
++              <label class="input-label">{{ t('admin.redeem.selectGroup') }}</label>
++              <Select v-model="generateForm.group_id" :options="passGroupOptions" searchable />
++              <p class="text-xs text-gray-500">{{ t('admin.redeem.passHint') }}</p>
++            </div>
++            <div v-if="generateForm.type === 'balance_gift'" class="space-y-2">
++              <label class="input-label">{{ t('admin.redeem.maxClaims') }}</label>
++              <input v-model.number="generateForm.max_uses" type="number" class="input" min="0" max="100000000" step="1" required />
++              <p class="text-xs text-gray-500">{{ t('admin.redeem.giftHint') }}</p>
+             </div>
+             <!-- 邀请码类型：显示提示信息 -->
+             <div v-if="generateForm.type === 'invitation'" class="rounded-lg bg-blue-50 p-3 dark:bg-blue-900/20">
+@@ -385,7 +400,7 @@
+                 :placeholder="t('admin.redeem.customExpiryDays')"
+               />
+             </div>
+-            <div>
++            <div v-if="!isGroupPass && generateForm.type !== 'balance_gift'">
+               <label class="input-label">{{ t('admin.redeem.count') }}</label>
+               <input
+                 v-model.number="generateForm.count"
+@@ -740,6 +755,9 @@
+ ])
+ 
+ const typeOptions = computed(() => [
++  { value: 'group_access', label: t('admin.redeem.types.group_access') },
++  { value: 'group_discount', label: t('admin.redeem.types.group_discount') },
++  { value: 'balance_gift', label: t('admin.redeem.types.balance_gift') },
+   { value: 'balance', label: t('admin.redeem.balance') },
+   { value: 'concurrency', label: t('admin.redeem.concurrency') },
+   { value: 'subscription', label: t('admin.redeem.subscription') },
+@@ -747,6 +765,8 @@
+ ])
+ 
+ const filterTypeOptions = computed(() => [
++  { value: 'group_access', label: t('admin.redeem.types.group_access') },
++  { value: 'group_discount', label: t('admin.redeem.types.group_discount') },
+   { value: '', label: t('admin.redeem.allTypes') },
+   { value: 'balance', label: t('admin.redeem.balance') },
+   { value: 'concurrency', label: t('admin.redeem.concurrency') },
+@@ -836,6 +856,7 @@
+ ])
+ 
+ const generateForm = reactive({
++  max_uses: 0,
+   type: 'balance' as RedeemCodeType,
+   value: 10,
+   count: 1,
+@@ -845,11 +866,22 @@
+   custom_expiry_days: 7
+ })
+ 
+-// 监听类型变化，邀请码类型时自动设置 value 为 0
++const isGroupPass = computed(() => ['group_access', 'group_discount'].includes(generateForm.type))
++const passGroupOptions = computed(() =>
++  subscriptionGroups.value
++    .filter(g => g.status === 'active' && g.subscription_type === 'standard' &&
++      g.is_exclusive === (generateForm.type === 'group_access'))
++    .map(g => ({ value: g.id, label: g.name + ' · ×' + g.rate_multiplier }))
++)
++
+ watch(
+   () => generateForm.type,
+   (newType) => {
+-    if (newType === 'invitation') {
++    generateForm.group_id = null
++    generateForm.max_uses = 0
++    if (isGroupPass.value || newType === 'balance_gift') generateForm.count = 1
++    if (newType === 'balance_gift') generateForm.expiry_option = '7'
++    if (newType === 'invitation' || newType === 'group_access' || newType === 'group_discount' || newType === 'balance_gift') {
+       generateForm.value = 0
+     } else if (generateForm.value === 0) {
+       generateForm.value = 10
+@@ -1027,12 +1059,23 @@
+ 
+ const handleGenerateCodes = async () => {
+   // 订阅类型必须选择分组
+-  if (generateForm.type === 'subscription' && !generateForm.group_id) {
++  if ((isGroupPass.value || generateForm.type === 'subscription') && !generateForm.group_id) {
+     appStore.showError(t('admin.redeem.groupRequired'))
+     return
+   }
+ 
+   const expiresInDays = getRedeemCodeExpiresInDays()
++  if (generateForm.type === 'balance_gift' && !expiresInDays) {
++    appStore.showError(t('admin.redeem.giftExpiry'))
++    return
++  }
++  if (generateForm.type === 'group_discount') {
++    const group = subscriptionGroups.value.find(g => g.id === Number(generateForm.group_id))
++    if (!group || !(generateForm.value > 0 && generateForm.value < group.rate_multiplier)) {
++      appStore.showError(t('admin.redeem.discountRequired'))
++      return
++    }
++  }
+   if (expiresInDays === null) {
+     appStore.showError(t('admin.redeem.expiryDaysRequired'))
+     return
+@@ -1044,9 +1087,10 @@
+       generateForm.count,
+       generateForm.type,
+       generateForm.value,
+-      generateForm.type === 'subscription' ? generateForm.group_id : undefined,
++      isGroupPass.value || generateForm.type === 'subscription' ? generateForm.group_id : undefined,
+       generateForm.type === 'subscription' ? generateForm.validity_days : undefined,
+-      expiresInDays
++      expiresInDays,
++      generateForm.max_uses
+     )
+     showGenerateDialog.value = false
+     generatedCodes.value = result
+@@ -1054,7 +1098,8 @@
+     // 重置表单
+     generateForm.group_id = null
+     generateForm.validity_days = 30
+-    generateForm.expiry_option = 'never'
++    generateForm.expiry_option = generateForm.type === 'balance_gift' ? '7' : 'never'
++    generateForm.max_uses = 0
+     generateForm.custom_expiry_days = 7
+     loadCodes()
+   } catch (error: any) {
+@@ -1118,9 +1163,11 @@
+ 
+ const confirmDeleteUnused = async () => {
+   try {
+-    // Get all unused codes and delete them
++    // Shared passes remain unused throughout their lifetime. Keep them until explicitly selected.
+     const unusedCodesResponse = await adminAPI.redeem.list(1, 1000, { status: 'unused' })
+-    const unusedCodeIds = unusedCodesResponse.items.map((code) => code.id)
++    const unusedCodeIds = unusedCodesResponse.items
++      .filter((code) => code.type !== 'group_access' && code.type !== 'group_discount')
++      .map((code) => code.id)
+ 
+     if (unusedCodeIds.length === 0) {
+       appStore.showInfo(t('admin.redeem.noUnusedCodes'))
+diff --git a/frontend/src/views/admin/__tests__/RedeemView.batchUpdate.spec.ts b/frontend/src/views/admin/__tests__/RedeemView.batchUpdate.spec.ts
+--- a/frontend/src/views/admin/__tests__/RedeemView.batchUpdate.spec.ts
++++ b/frontend/src/views/admin/__tests__/RedeemView.batchUpdate.spec.ts
+@@ -3,8 +3,10 @@
+ 
+ import RedeemView from '../RedeemView.vue'
+ 
+-const { listRedeemCodes, batchUpdateRedeemCodes, getAllGroups, showSuccess, showError, showInfo } =
++const { deleteBatch, generateShared, listRedeemCodes, batchUpdateRedeemCodes, getAllGroups, showSuccess, showError, showInfo } =
+   vi.hoisted(() => ({
++    deleteBatch: vi.fn(),
++    generateShared: vi.fn(),
+     listRedeemCodes: vi.fn(),
+     batchUpdateRedeemCodes: vi.fn(),
+     getAllGroups: vi.fn(),
+@@ -17,9 +19,9 @@
+   adminAPI: {
+     redeem: {
+       list: listRedeemCodes,
+-      generate: vi.fn(),
++      generate: generateShared,
+       delete: vi.fn(),
+-      batchDelete: vi.fn(),
++      batchDelete: deleteBatch,
+       batchUpdate: batchUpdateRedeemCodes,
+       exportCodes: vi.fn()
+     },
+@@ -142,6 +144,7 @@
+       pages: 1
+     })
+     batchUpdateRedeemCodes.mockResolvedValue({ updated: 1, message: 'ok' })
++    generateShared.mockReset().mockResolvedValue([])
+     getAllGroups.mockResolvedValue([])
+   })
+ 
+@@ -184,4 +187,91 @@
+     })
+     expect(showSuccess).toHaveBeenCalledWith('admin.redeem.batchUpdateSuccess')
+   })
++
++  const dialog = async (kind: string) => {
++    const common = { status: 'active', rate_multiplier: 1.5, subscription_type: 'standard' }
++    getAllGroups.mockResolvedValue([
++      { ...common, id: 12, name: 'Open', is_exclusive: false },
++      { ...common, id: 13, name: 'Private', is_exclusive: true },
++      { ...common, id: 14, name: 'Disabled', is_exclusive: true, status: 'disabled' },
++      { ...common, id: 15, name: 'Subscription', is_exclusive: false, subscription_type: 'subscription' }
++    ])
++    const wrapper = mount(RedeemView, {
++      attachTo: document.body,
++      global: {
++        stubs: {
++          AppLayout: { template: '<div><slot /></div>' },
++          TablePageLayout: {
++            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
++          },
++          DataTable: DataTableStub,
++          Pagination: true,
++          ConfirmDialog: true,
++          Select: SelectStub,
++          GroupBadge: true,
++          GroupOptionItem: true,
++          Icon: true,
++          Teleport: true
++        }
++      }
++    })
++
++    await flushPromises()
++
++    await wrapper.findAll('button').find(b => b.text().includes('admin.redeem.generateCodes'))!.trigger('click')
++    const form = wrapper.get('form')
++    await form.get('select').setValue(kind)
++    await flushPromises()
++    return { wrapper, form: wrapper.get('form') }
++  }
++
++  it('lists only eligible private groups for a shared pass', async () => {
++    const { wrapper, form } = await dialog('group_access')
++    const groups = form.findAll('select')[1]
++    expect(groups.findAll('option').map(o => o.attributes('value'))).toEqual(['13'])
++    await groups.setValue('13')
++    await form.trigger('submit')
++    await flushPromises()
++    expect(generateShared).toHaveBeenCalledWith(1, 'group_access', 0, 13, undefined, undefined, 0)
++    wrapper.unmount()
++  })
++
++  it('prevents an equal rate, then passes the chosen discount and public group', async () => {
++    const { wrapper, form } = await dialog('group_discount')
++    const groups = form.findAll('select')[1]
++    expect(groups.findAll('option').map(o => o.attributes('value'))).toEqual(['12'])
++    await groups.setValue('12')
++    await form.get('input').setValue('1.5')
++    await form.trigger('submit')
++    expect(showError).toHaveBeenCalledWith('admin.redeem.discountRequired')
++    expect(generateShared).not.toHaveBeenCalled()
++    await form.get('input').setValue('0.75')
++    await form.trigger('submit')
++    await flushPromises()
++    expect(generateShared).toHaveBeenCalledWith(1, 'group_discount', 0.75, 12, undefined, undefined, 0)
++    wrapper.unmount()
++  })
++
++  it('issues one expiring shared gift with the specified quota', async () => {
++    const { wrapper, form } = await dialog('balance_gift')
++    const [value, quota] = form.findAll('input')
++    await value.setValue('1.25')
++    await quota.setValue('8')
++    await form.trigger('submit')
++    await flushPromises()
++    expect(generateShared).toHaveBeenCalledWith(1, 'balance_gift', 1.25, undefined, undefined, 7, 8)
++    wrapper.unmount()
++  })
++
++  it('keeps shared passes during the unused code cleanup', async () => {
++    const { wrapper } = await dialog('group_access')
++    listRedeemCodes.mockResolvedValueOnce({items: [
++      {id: 41, type: 'group_access'}, {id: 42, type: 'group_discount'}, {id: 43, type: 'balance'}
++    ]})
++    deleteBatch.mockResolvedValueOnce({ deleted: 1 })
++    const vm = wrapper.vm as unknown as { confirmDeleteUnused: () => Promise<void> }
++    await vm.confirmDeleteUnused()
++    expect(deleteBatch).toHaveBeenCalledWith([43])
++    wrapper.unmount()
++  })
+ })

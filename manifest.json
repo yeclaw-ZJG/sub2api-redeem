@@ -1,0 +1,109 @@
+{
+  "id": "yeclaw-redeem-0.2.30-r1",
+  "version": "0.2.30",
+  "commit": "bbdd6de93857a7c3c1a678488f9a963ba4406896",
+  "guards": {
+    "backend/cmd/server/VERSION": "73cc63374713b2629e5fba455fb0f85716119888dc8ba0477b111d8f65d70658",
+    "backend/go.mod": "31fde9807b8c16cebb12887c33287b85e5dfdc3215d286d0bd4886321aa2b417",
+    "backend/go.sum": "6e0d08ccab3453ef3a532b885c06a2662e7b636b04233f0d0d8583a9c4ebd9d1",
+    "backend/migrations/migrations.go": "234661eba848d5af190c2f4cb4d05152db35ab1d85cecdede4d93fd7429e7b28",
+    "backend/internal/repository/migrations_runner.go": "6b9593c76b507a2596fef092847283edc68dab603059a8f8ec0ac99bbcdbd0e1",
+    "frontend/package.json": "62f6bf14dee8805e1184d5792875c24f5b6690c6d3d839a1ff0ffca68d2276f3",
+    "frontend/pnpm-lock.yaml": "e39cb54c660c57ecc455676ea7989b7689ddca97214dca4fe99ea697ef79543b"
+  },
+  "files": {
+    "backend/internal/handler/admin/redeem_handler.go": {
+      "before": "71002659a64743d0e371357db13efdfa0b1282f370042bef7f9c5a0e3af15943",
+      "after": "0df1eb0ac50077cfda146e4a94ea2e28e81c1cccc9b465e80d714dbf8c74a614"
+    },
+    "backend/internal/handler/redeem_handler.go": {
+      "before": "4baf34690fd47414bcb584b5f6627bb846b90cd23c8fbcf4f06ecf8429f50a1a",
+      "after": "b48425c4d9f28c6e1f33aff152165dfc4792c21468a833a81eb975ff3ab77552"
+    },
+    "backend/internal/repository/redeem_code_repo.go": {
+      "before": "7af63a5ef7a9361427542d528d57cd7d3d31a0b64248a2b1b87e7b02e768db46",
+      "after": "2406b9584d11f60d1761f835b03e894e6e568a8f47c0f57cf766f079ebfe1a23"
+    },
+    "backend/internal/repository/redeem_shared_postgres_test.go": {
+      "before": null,
+      "after": "9528e595dd1948f42878b7978a000fec95e01d5a03f54203435e0258f5cfd91d"
+    },
+    "backend/internal/service/admin_service.go": {
+      "before": "9d84d884f034521701403bb32b40d09cdfb11e02ac6b85db4418c268b778e349",
+      "after": "b974c38b4525e7f186257eeba96fc0d2ba4547bc64e190eef3ff67fec428f894"
+    },
+    "backend/internal/service/admin_user.go": {
+      "before": "628128a1bee5114403ca653c3536c077d8b7c198020add75f373c405fefd15ac",
+      "after": "9a5001bada806208b6f75d1c4dad0c2b1464a930ed28afc008e629538206a542"
+    },
+    "backend/internal/service/api_key_auth_cache_impl.go": {
+      "before": "4a0b19f5976c622d1abad9d49b260bff3dcb90ed0a0ef43d391629664b1bf915",
+      "after": "3ed885101074bdf09bb6b8629d906eed207939ac5b890d4293d8d247531a86c0"
+    },
+    "backend/internal/service/promo_service.go": {
+      "before": "db44785894dd957d7e47bfe0f36070a9d5189085dc604b6b61c29f428b1ac908",
+      "after": "5f303c06db9c662c7c0f3b5cd2f35287f75047fb9d76b920d62d4027de904fea"
+    },
+    "backend/internal/service/redeem_balance_gift.go": {
+      "before": null,
+      "after": "c497d2ca02f13892a0d79dc6ea8d207aab15f3e20780d93e97c49b5dba1f5d9c"
+    },
+    "backend/internal/service/redeem_balance_gift_test.go": {
+      "before": null,
+      "after": "25028e85913e2d3e6e7ec50b9b336974596bdd23845db56cf76be857bc7db3c0"
+    },
+    "backend/internal/service/redeem_group_access.go": {
+      "before": null,
+      "after": "34f8d5bedb8ded3c394a0f03777973414934735ba482beca88ec92038deae761"
+    },
+    "backend/internal/service/redeem_group_access_test.go": {
+      "before": null,
+      "after": "f7ffc4e9919b46958b10ed82f30516db929a5fb49511bef3c1a8bebe0abac884"
+    },
+    "backend/internal/service/redeem_group_discount.go": {
+      "before": null,
+      "after": "838e7d749dae630789c1833cd19e87bc9a1a92f7685fa59f265be6fc227d55c1"
+    },
+    "backend/internal/service/redeem_group_discount_test.go": {
+      "before": null,
+      "after": "fcc70052900e48dadbacb1be32cf61e93688bceeee9bc0eea63e19c59719ab21"
+    },
+    "backend/internal/service/redeem_service.go": {
+      "before": "ff763d6ab2cf0bdd15fec0889c886bcf886d5ab8d27768f9b94243c6351c3fa8",
+      "after": "72809e220229995c4b4d411c54b82fc9ed7f70b213bdb196015ae30a9166ff23"
+    },
+    "backend/internal/service/redeem_shared_admin_test.go": {
+      "before": null,
+      "after": "6a1e3b47224b469448b09941a41c0d501025376af295301559539f3656c88859"
+    },
+    "backend/internal/service/user_group_rate_resolver.go": {
+      "before": "f2e1f68041861724f49fd5f43fe9cef323d67c460e63bdfecc111013c03f32a6",
+      "after": "99e854a00615f9cc2a16a86086f6dcda058bb461ecebaf1142bbcb007f1f35e4"
+    },
+    "frontend/src/api/admin/redeem.ts": {
+      "before": "1f428a0ae727ac2e1f275593ae838b0a79a20bf110004b328a46f14b33b518ee",
+      "after": "96361e8866b881e7d89bd12e142a99973fb6a9aa0a421ab303454e6e4b2db91f"
+    },
+    "frontend/src/i18n/locales/en/admin/resources.ts": {
+      "before": "540277baef944683bf177c614856ed9396d6e55f19f4c5da9aeb102c9bf5c861",
+      "after": "821269aff88299edc66b9821d42bb3cc8f33affd5c4e1f65049a3ed87459aa40"
+    },
+    "frontend/src/i18n/locales/zh/admin/resources.ts": {
+      "before": "827bbaba896a3fbddbb94b331531233ca68346e9217d5c7c5d1e5258025c7c48",
+      "after": "261492ba3cf432305cff77ec264df65ced523687940c07218e20ca69e8561f2c"
+    },
+    "frontend/src/types/index.ts": {
+      "before": "9d124e588d2454b9d883d806a976e0236ceb448b8d091b27a20101a04d648398",
+      "after": "0ff17fde660a627d05e79134e3b4705775b34b9aac8c6f88abfa31c0cf388023"
+    },
+    "frontend/src/views/admin/RedeemView.vue": {
+      "before": "c89681cb20e297c45b1e5f0edb9af7734d2362788463c8b4d131a96f6d5ccb40",
+      "after": "305bc2ba01091a618642a0d1de329e9ed33d3ec233b45b3b07d0762ffd515ba0"
+    },
+    "frontend/src/views/admin/__tests__/RedeemView.batchUpdate.spec.ts": {
+      "before": "511c475cf326d30f72021bd095d2ca45b083201ebad89e28e05dff102e1bdb0c",
+      "after": "8b22072f37d4aaa395fdf08f1ca63cbc143c63d981de071fd0b9da8c8ee72530"
+    }
+  },
+  "patch_sha256": "1435388123c849941f1798a768b08edfceea1acaa084a7216ad976923b9a1730"
+}
