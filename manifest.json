@@ -1,15 +1,17 @@
 {
-  "id": "yeclaw-redeem-0.2.30-r1",
-  "version": "0.2.30",
-  "commit": "bbdd6de93857a7c3c1a678488f9a963ba4406896",
+  "id": "yeclaw-redeem-0.2.32-r1",
+  "version": "0.2.32",
+  "release": "v0.2.32",
+  "commit": "998890b2d8841464191cea06a297b27d39adb2f6",
   "guards": {
-    "backend/cmd/server/VERSION": "73cc63374713b2629e5fba455fb0f85716119888dc8ba0477b111d8f65d70658",
+    "backend/cmd/server/VERSION": "da7ef2c650bd6d201778dd5b825d7e98dac63ed5b00c00bf127b03a1372e99e6",
     "backend/go.mod": "31fde9807b8c16cebb12887c33287b85e5dfdc3215d286d0bd4886321aa2b417",
     "backend/go.sum": "6e0d08ccab3453ef3a532b885c06a2662e7b636b04233f0d0d8583a9c4ebd9d1",
     "backend/migrations/migrations.go": "234661eba848d5af190c2f4cb4d05152db35ab1d85cecdede4d93fd7429e7b28",
     "backend/internal/repository/migrations_runner.go": "6b9593c76b507a2596fef092847283edc68dab603059a8f8ec0ac99bbcdbd0e1",
-    "frontend/package.json": "62f6bf14dee8805e1184d5792875c24f5b6690c6d3d839a1ff0ffca68d2276f3",
-    "frontend/pnpm-lock.yaml": "e39cb54c660c57ecc455676ea7989b7689ddca97214dca4fe99ea697ef79543b"
+    "frontend/package.json": "c64af681bfbd074f716e5c90cf79e4838d1c381721de5d4026681db07bf87a0c",
+    "frontend/pnpm-lock.yaml": "59b3939fbbbb024b9dc06749dc2991074ff2cc5d3dee2d475181427ac8a13d34",
+    "backend/migrations/253_group_image_price_8k.sql": "50556891b462e123d40c02d5f1cacc41de52ad07e17b1732cd8834e2b2ea5cec"
   },
   "files": {
     "backend/internal/handler/admin/redeem_handler.go": {
@@ -29,16 +31,16 @@
       "after": "9528e595dd1948f42878b7978a000fec95e01d5a03f54203435e0258f5cfd91d"
     },
     "backend/internal/service/admin_service.go": {
-      "before": "9d84d884f034521701403bb32b40d09cdfb11e02ac6b85db4418c268b778e349",
-      "after": "b974c38b4525e7f186257eeba96fc0d2ba4547bc64e190eef3ff67fec428f894"
+      "before": "959e859bef497230b6fd8629258192fdc20af6de545487e702f73f2c42ae3947",
+      "after": "2776350836e610950f414f47b4bcd0ba121d27761df7c9f668918524c7be7c05"
     },
     "backend/internal/service/admin_user.go": {
       "before": "628128a1bee5114403ca653c3536c077d8b7c198020add75f373c405fefd15ac",
       "after": "9a5001bada806208b6f75d1c4dad0c2b1464a930ed28afc008e629538206a542"
     },
     "backend/internal/service/api_key_auth_cache_impl.go": {
-      "before": "4a0b19f5976c622d1abad9d49b260bff3dcb90ed0a0ef43d391629664b1bf915",
-      "after": "3ed885101074bdf09bb6b8629d906eed207939ac5b890d4293d8d247531a86c0"
+      "before": "2495985366bb5792fc0d97b26572d6c3722f9ee8df7d630a2f22b90e1b7ef827",
+      "after": "c6f52c45216d9d988f4bc1247abc093b0aead1cffac3d8a3098013c7399e44db"
     },
     "backend/internal/service/promo_service.go": {
       "before": "db44785894dd957d7e47bfe0f36070a9d5189085dc604b6b61c29f428b1ac908",
@@ -93,8 +95,8 @@
       "after": "261492ba3cf432305cff77ec264df65ced523687940c07218e20ca69e8561f2c"
     },
     "frontend/src/types/index.ts": {
-      "before": "9d124e588d2454b9d883d806a976e0236ceb448b8d091b27a20101a04d648398",
-      "after": "0ff17fde660a627d05e79134e3b4705775b34b9aac8c6f88abfa31c0cf388023"
+      "before": "7bc4fb8cb70f1f06c92e9439578226cccd1936ba8bb74934734e09b1372c2d1d",
+      "after": "2287b13ad83f88eb15a65262908eb00574ed572a22066a682b39ac3ac43fc38d"
     },
     "frontend/src/views/admin/RedeemView.vue": {
       "before": "c89681cb20e297c45b1e5f0edb9af7734d2362788463c8b4d131a96f6d5ccb40",
@@ -105,5 +107,5 @@
       "after": "8b22072f37d4aaa395fdf08f1ca63cbc143c63d981de071fd0b9da8c8ee72530"
     }
   },
-  "patch_sha256": "1435388123c849941f1798a768b08edfceea1acaa084a7216ad976923b9a1730"
+  "patch_sha256": "e260dcf4f200ff72c3650bb26840677ed2fa65dca8aa0bda933176a3d05b9ddd"
 }

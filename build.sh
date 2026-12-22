@@ -8,7 +8,7 @@ if [ "$#" -ne 1 ] || [ ! -d "$1" ]; then
 fi
 KIT=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
 SOURCE=$(CDPATH= cd -P -- "$1" && pwd)
-IMAGE=yeclaw-redeem:0.2.30-r1
+IMAGE=yeclaw-redeem:0.2.32-r1
 command -v python3 >/dev/null
 command -v docker >/dev/null
 docker info >/dev/null
@@ -32,7 +32,7 @@ PY
 python3 "$KIT/install.py" check --source "$SOURCE"
 python3 "$KIT/install.py" apply --source "$SOURCE"
 python3 "$KIT/install.py" verify --source "$SOURCE"
-DOCKER_BUILDKIT=1 docker build --build-arg VERSION=0.2.30-yeclaw-redeem.1 \
-    --build-arg COMMIT=bbdd6de-redeem.1 -t "$IMAGE" "$SOURCE"
+DOCKER_BUILDKIT=1 docker build --build-arg VERSION=0.2.32-yeclaw-redeem.1 \
+    --build-arg COMMIT=998890b-redeem.1 -t "$IMAGE" "$SOURCE"
 docker image inspect --format '{{.Id}}' "$IMAGE"
 echo "Local image built: $IMAGE. Follow README.md before rollout."

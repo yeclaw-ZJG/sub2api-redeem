@@ -12,8 +12,8 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-MANIFEST_SHA = "c86ec17630b20a5ee8839bb60361f9f1a46037ac8b8a7e10e661ce20f92e466b"
-PACKAGE = "yeclaw-redeem-0.2.30-r1"
+MANIFEST_SHA = "d49bbdd92126331ccfa956f3c7e9928814865d1a5e36e1bd86567f2159849216"
+PACKAGE = "yeclaw-redeem-0.2.32-r1"
 
 class Stop(Exception):
     pass
@@ -226,7 +226,7 @@ def exclusive(root, write):
         lock.unlink()
 
 def main():
-    parser = argparse.ArgumentParser(description="Sub2API v0.2.30 共享兑换码增量工具")
+    parser = argparse.ArgumentParser(description="Sub2API v0.2.32 共享兑换码增量工具")
     parser.add_argument("action", choices=("check", "apply", "verify", "rollback"))
     parser.add_argument("--source", type=Path, required=True, help="包含 backend 和 frontend 的源码根目录")
     args = parser.parse_args()

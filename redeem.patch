@@ -220,7 +220,7 @@ new file mode 100644
 diff --git a/backend/internal/service/admin_service.go b/backend/internal/service/admin_service.go
 --- a/backend/internal/service/admin_service.go
 +++ b/backend/internal/service/admin_service.go
-@@ -567,6 +567,7 @@
+@@ -569,6 +569,7 @@
  }
  
  type GenerateRedeemCodesInput struct {
@@ -1466,7 +1466,7 @@ diff --git a/frontend/src/i18n/locales/zh/admin/resources.ts b/frontend/src/i18n
 diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
 --- a/frontend/src/types/index.ts
 +++ b/frontend/src/types/index.ts
-@@ -1835,7 +1835,7 @@
+@@ -1839,7 +1839,7 @@
  
  // ==================== Usage & Redeem Types ====================
  
@@ -1475,7 +1475,7 @@ diff --git a/frontend/src/types/index.ts b/frontend/src/types/index.ts
  export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live'
  export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
  export type ImageSizeBreakdown = Record<string, number>
-@@ -1986,6 +1986,7 @@
+@@ -1990,6 +1990,7 @@
  }
  
  export interface GenerateRedeemCodesRequest {

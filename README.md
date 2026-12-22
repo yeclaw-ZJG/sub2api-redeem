@@ -2,9 +2,11 @@
 
 # Sub2API 万能兑换码与分组权益系统
 
+[下载独立 ZIP](https://github.com/yeclaw-ZJG/sub2api-redeem/releases/download/v0.2.32/sub2api-redeem-v0.2.32.zip) · [SHA-256](https://github.com/yeclaw-ZJG/sub2api-redeem/releases/download/v0.2.32/sub2api-redeem-v0.2.32.zip.sha256) · [发布记录](https://github.com/yeclaw-ZJG/sub2api-redeem/releases/tag/v0.2.32)
+
 一条活动码可以发给多人，每个账号最多领一次余额。也可以向用户发放指定分组的访问权限或个人优惠倍率。管理员继续从「兑换码管理」生成，用户继续在原兑换页领取。
 
-适配 **Sub2API v0.2.30**。独立源码补丁，含管理端表单、中英文文案、后端事务和测试。无需其他 yeclaw 仓库，无新增数据库迁移。
+适配 **Sub2API v0.2.32**。独立源码补丁，含管理端表单、中英文文案、后端事务和测试。可独立安装。扩展本身不增加数据库迁移。主站从 v0.2.30 升级时，由 Sub2API 自动应用官方 8K 图片价格迁移。
 
 | 类型 | 管理员设置 | 领取结果 |
 | --- | --- | --- |
@@ -27,18 +29,19 @@
 从 [版本下载页](https://github.com/yeclaw-ZJG/sub2api-redeem/releases) 取得 ZIP 和同名校验文件。核对 SHA-256 后解压，进入包目录。准备 Python 3.9+、Git、Docker BuildKit 或原版的构建工具链。安装器只读写指定的源码副本，不接触运行中的服务和数据库。
 
 ```sh
+set -eu
 sha256sum -c SHA256SUMS
 KIT="$PWD"
 SRC=/opt/build/sub2api-redeem
-git -c core.autocrlf=false clone --depth 1 --branch v0.2.30 \
+git -c core.autocrlf=false clone --depth 1 --branch v0.2.32 \
   https://github.com/Wei-Shaw/sub2api.git "$SRC"
-git -C "$SRC" rev-parse HEAD
+test "$(git -C "$SRC" rev-parse HEAD)" = 998890b2d8841464191cea06a297b27d39adb2f6
 python3 install.py check --source "$SRC"
 ```
 
-官方提交为 `bbdd6de93857a7c3c1a678488f9a963ba4406896`。已有该版源码的站点请直接指定自身构建副本，跳过克隆。遇到文件冲突时请在独立分支人工合并，避免覆盖其他定制。
+官方提交为 `998890b2d8841464191cea06a297b27d39adb2f6`。已有该版源码的站点请直接指定自身构建副本，跳过克隆。遇到文件冲突时请在独立分支人工合并，避免覆盖其他定制。
 
-- **Docker 构建**运行 `sh build.sh "$SRC"`。脚本预检、备份、安装并构建本地镜像 `yeclaw-redeem:0.2.30-r1`，不会上传镜像或替换线上容器。
+- **Docker 构建**运行 `sh build.sh "$SRC"`。脚本预检、备份、安装并构建本地镜像 `yeclaw-redeem:0.2.32-r1`，不会上传镜像或替换线上容器。
 - **自有流水线**依次执行下方命令，按原版流程先构建前端，再构建带 `embed` 标签的后端。两个部分需一起上线。
 
 ```sh
@@ -46,14 +49,41 @@ python3 install.py apply --source "$SRC"
 python3 install.py verify --source "$SRC"
 ```
 
-安装器对 15 个原有文件做备份，另加 8 个新文件。备份保存在源码同级的 `.<源码目录名>.yeclaw-redeem-0.2.30-r1.backup`。目标有变更、只应用了部分补丁或备份损坏时会停止。不要在安装期间并发修改源码。
+安装器对 15 个原有文件做备份，另加 8 个新文件。备份保存在源码同级的 `.<源码目录名>.yeclaw-redeem-0.2.32-r1.backup`。目标有变更、只应用了部分补丁或备份损坏时会停止。不要在安装期间并发修改源码。
 
-## 与缓存计费一起使用
+## 从已发布版本升级
 
-只需要兑换功能时跳过本节。若要同时使用 [缓存计费扩展](https://github.com/yeclaw-ZJG/sub2api-cache-billing)，两个 v0.1.0 补丁在官方 v0.2.30 上有 5 个共同修改的文件，修改段落可合并。请从原版的**干净 Git 分支**开始，用下列流程代替独立安装器。请先校验两个包，并按缓存项目 DEPLOY.md 预检数据库。
+适用起点为基于官方 **v0.2.30** 的 v0.1.0。已有余额活动、分组授权和个人优惠保存在原数据库。升级期间保留旧版和备份，切换前完成领用、限额和到期检查。
+
+请准备三个互不嵌套的目录，分别存放解压后的新功能包、已安装旧版的完整源码和全新官方 v0.2.32 源码。在新功能包目录运行。将 `OLD` 改成旧源码副本的路径，`NEXT` 指向尚未使用的目录。
 
 ```sh
-# CACHE 指向缓存计费包的解压目录
+set -eu
+sha256sum -c SHA256SUMS
+OLD=/opt/build/sub2api-redeem-old
+NEXT=/opt/build/sub2api-redeem-v0.2.32
+git -c core.autocrlf=false clone --depth 1 --branch v0.2.32 \
+  https://github.com/Wei-Shaw/sub2api.git "$NEXT"
+test "$(git -C "$NEXT" rev-parse HEAD)" = 998890b2d8841464191cea06a297b27d39adb2f6
+python3 upgrade.py check --old-source "$OLD" --source "$NEXT"
+python3 upgrade.py apply --old-source "$OLD" --source "$NEXT"
+python3 install.py verify --source "$NEXT"
+```
+
+`upgrade.py` 只读核对旧源码，按完整文件清单验证新目录，并在其中执行安装。两侧源码使用 LF 换行，校验排除 `.git`、`frontend/node_modules` 和 `backend/internal/web/dist`。请单独保留现有配置和数据。含其他二开、生成文件或自定义改动时，在独立分支合并并重新测试。只有运行镜像的站点可在全新源码上按首次安装构建，在隔离库演练原数据库升级。
+
+执行 `KIT="$PWD"` 和 `SRC="$NEXT"` 后，使用这个已安装的源码目录构建并验收，不必再克隆。使用 Docker 时运行 `sh build.sh "$SRC"`。`install.py rollback` 仅撤销新目录内的增量，恢复官方 v0.2.32 源码。它不会恢复旧服务、撤销迁移或回退账务。
+
+## 可选组合安装
+
+**组合限制**　缓存计费与一键副站在 5 个文件上存在冲突，涉及用量汇总、趋势、API 密钥缓存和分组管理。请勿将这两个包直接叠加，三包组合也未通过验收。两个已验证的组合均从官方 v0.2.32 干净 Git 分支开始，分别为「兑换码 + 缓存计费」和「兑换码 + 一键副站」。
+
+以缓存计费为例。先校验两个包，并按对方部署文档完成数据库预检。在本包目录将 `KIT` 设为本包绝对路径，`SRC` 指向未经安装器修改的官方源码，`CACHE` 指向解压后的缓存包。换成副站时，改用副站包目录和 `portals.patch`。两种组合都需保留相应扩展的独立部署与账务限制。副站仅接受主站普通正额单次余额码，多人活动码、通行码、优惠码仅在主站使用。
+
+```sh
+set -eu
+KIT="$PWD"
+CACHE=/opt/packages/sub2api-cache-billing-v0.2.32
 git -C "$SRC" switch -c local/redeem-and-cache
 git -C "$SRC" apply --check "$KIT/redeem.patch" &&
   git -C "$SRC" apply --index "$KIT/redeem.patch" &&
