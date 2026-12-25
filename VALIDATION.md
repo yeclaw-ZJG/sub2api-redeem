@@ -1,4 +1,4 @@
-**源头中转 [yeclaw.cc](https://yeclaw.cc)**
+**源头中转 [yeclaw.cc](https://www.yeclaw.cc/?aff=NQ7VQ4Q8)**
 
 # Sub2API 万能兑换码与分组权益系统验证记录
 
