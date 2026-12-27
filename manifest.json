@@ -1,17 +1,18 @@
 {
-  "id": "yeclaw-redeem-0.2.32-r1",
-  "version": "0.2.32",
-  "release": "v0.2.32",
-  "commit": "998890b2d8841464191cea06a297b27d39adb2f6",
+  "id": "yeclaw-redeem-0.2.33-r1",
+  "version": "0.2.33",
+  "release": "v0.2.33",
+  "commit": "efc24fdc0bc22376cb0c5652960c4637269155b9",
   "guards": {
-    "backend/cmd/server/VERSION": "da7ef2c650bd6d201778dd5b825d7e98dac63ed5b00c00bf127b03a1372e99e6",
+    "backend/cmd/server/VERSION": "32184eeb4002cad5b1e85217985dcd1f1af0e3719af2958b1b712cfd8a0a2554",
     "backend/go.mod": "31fde9807b8c16cebb12887c33287b85e5dfdc3215d286d0bd4886321aa2b417",
     "backend/go.sum": "6e0d08ccab3453ef3a532b885c06a2662e7b636b04233f0d0d8583a9c4ebd9d1",
     "backend/migrations/migrations.go": "234661eba848d5af190c2f4cb4d05152db35ab1d85cecdede4d93fd7429e7b28",
     "backend/internal/repository/migrations_runner.go": "6b9593c76b507a2596fef092847283edc68dab603059a8f8ec0ac99bbcdbd0e1",
-    "frontend/package.json": "c64af681bfbd074f716e5c90cf79e4838d1c381721de5d4026681db07bf87a0c",
-    "frontend/pnpm-lock.yaml": "59b3939fbbbb024b9dc06749dc2991074ff2cc5d3dee2d475181427ac8a13d34",
-    "backend/migrations/253_group_image_price_8k.sql": "50556891b462e123d40c02d5f1cacc41de52ad07e17b1732cd8834e2b2ea5cec"
+    "frontend/package.json": "f24d2c3c976470004387b92f9f5edf0b09d8e44763fca98fe6163f55ce5846ca",
+    "frontend/pnpm-lock.yaml": "a8c3efbbe49ab8204cc42d542addec3f3406007172e8a6f6451ef752ad0e8678",
+    "backend/migrations/253_group_image_price_8k.sql": "50556891b462e123d40c02d5f1cacc41de52ad07e17b1732cd8834e2b2ea5cec",
+    "backend/migrations/254_allow_8k_image_usage.sql": "98b5ea7a0c04d0186d6969432a425321ac02dfea9d3a39584b131552f02ac968"
   },
   "files": {
     "backend/internal/handler/admin/redeem_handler.go": {
